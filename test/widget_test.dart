@@ -8,8 +8,9 @@ void main() {
     await tester.pumpWidget(const ShopeeApp());
 
     expect(find.text('Login dengan Cookies'), findsOneWidget);
+    expect(find.text('Cari Produk'), findsOneWidget);
     expect(find.text('Cek URL Produk'), findsOneWidget);
     expect(find.text('Masuk'), findsOneWidget);
-    expect(find.byType(TextField), findsNWidgets(2));
+    expect(find.byType(TextField), findsNWidgets(4));
   });
 }

@@ -9,6 +9,10 @@ const _kChromeUA =
     'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
     'Chrome/120.0.0.0 Safari/537.36';
 
+/// Backend base URL. Override at build/run time with:
+///   flutter run --dart-define=BACKEND_URL=http://192.168.1.10:8000
+const _kBackendBase = String.fromEnvironment('BACKEND_URL', defaultValue: 'http://127.0.0.1:8000');
+
 void main() {
   runApp(const ShopeeApp());
 }
@@ -30,6 +34,75 @@ class ShopeeApp extends StatelessWidget {
   }
 }
 
+class _ShopItem {
+  final String name;
+  final double price;
+  final String imageUrl;
+  final int sold;
+  final String location;
+  final double rating;
+  final int itemid;
+  final int shopid;
+
+  const _ShopItem({
+    required this.name,
+    required this.price,
+    required this.imageUrl,
+    required this.sold,
+    required this.location,
+    required this.rating,
+    required this.itemid,
+    required this.shopid,
+  });
+
+  String get url => 'https://shopee.co.id/product/$shopid/$itemid';
+}
+
+class _SortOption {
+  final String label;
+  final String key;
+
+  const _SortOption(this.label, this.key);
+}
+
+const _sortOptions = <_SortOption>[
+  _SortOption('Termurah', 'price_asc'),
+  _SortOption('Termahal', 'price_desc'),
+  _SortOption('Terlaris', 'sales'),
+  _SortOption('Terbaru', 'ctime'),
+  _SortOption('Relevansi', 'relevancy'),
+];
+
+class _FlashItem {
+  final String name;
+  final double price;
+  final double originalPrice;
+  final int discount;
+  final String imageUrl;
+  final int sold;
+  final int stock;
+  final String location;
+  final double rating;
+  final int itemid;
+  final int shopid;
+
+  const _FlashItem({
+    required this.name,
+    required this.price,
+    required this.originalPrice,
+    required this.discount,
+    required this.imageUrl,
+    required this.sold,
+    required this.stock,
+    required this.location,
+    required this.rating,
+    required this.itemid,
+    required this.shopid,
+  });
+
+  String get url => 'https://shopee.co.id/product/$shopid/$itemid';
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -41,6 +114,7 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _cookieController = TextEditingController();
   final TextEditingController _urlController = TextEditingController();
   final TextEditingController _selVarianController = TextEditingController();
+  final TextEditingController _searchKeywordController = TextEditingController();
 
   String? _username;
   String? _loginInfo;
@@ -51,6 +125,16 @@ class _HomePageState extends State<HomePage> {
   bool _buying = false;
   bool _headful = false;
 
+  bool _searching = false;
+  String? _searchError;
+  List<_ShopItem> _searchResults = const [];
+  int _sortIndex = 0;
+
+  bool _flashLoading = false;
+  String? _flashError;
+  String? _flashSessionInfo;
+  List<_FlashItem> _flashItems = const [];
+
   String _cookies = '';
 
   final List<String> _logs = [];
@@ -60,6 +144,7 @@ class _HomePageState extends State<HomePage> {
     _cookieController.dispose();
     _urlController.dispose();
     _selVarianController.dispose();
+    _searchKeywordController.dispose();
     super.dispose();
   }
 
@@ -145,6 +230,7 @@ class _HomePageState extends State<HomePage> {
         });
         _term('Login berhasil: $username');
         _showSnack('Login berhasil: $_username');
+        _sendCookiesToBackend(cookie);
       } else {
         setState(() {
           _username = null;
@@ -208,6 +294,184 @@ class _HomePageState extends State<HomePage> {
       }
     } finally {
       if (mounted) setState(() => _checkingProduct = false);
+    }
+  }
+
+  String _formatRupiah(double value) {
+    final s = value.round().toString();
+    final b = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) b.write('.');
+      b.write(s[i]);
+    }
+    return 'Rp $b';
+  }
+
+  String _formatSold(int n) {
+    if (n >= 1000) {
+      final rb = (n / 1000).toStringAsFixed(1);
+      return '${rb.endsWith('.0') ? rb.substring(0, rb.length - 2) : rb}rb';
+    }
+    return '$n';
+  }
+
+  Future<void> _sendCookiesToBackend(String cookie) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$_kBackendBase/api/cookies'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'cookies': cookie}),
+          )
+          .timeout(const Duration(seconds: 10));
+      _term('Backend cookies -> HTTP ${res.statusCode}');
+    } catch (e) {
+      _term('Backend tidak terhubung ($e) — jalankan: python backend/app.py');
+    }
+  }
+
+  Future<void> _searchItems() async {
+    final kw = _searchKeywordController.text.trim();
+    if (kw.isEmpty) {
+      _showSnack('Masukkan kata kunci dulu ya');
+      return;
+    }
+    final sort = _sortOptions[_sortIndex];
+    setState(() {
+      _searching = true;
+      _searchError = null;
+    });
+    _term('Cari: "$kw" (${sort.label}) via backend');
+    try {
+      final url = '$_kBackendBase/api/search'
+          '?q=${Uri.encodeQueryComponent(kw)}&sort=${sort.key}';
+      final res = await http
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 60));
+      _term('GET $url -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['error'] != null) {
+        final msg = body['message'] is String ? body['message'] as String : 'Gagal';
+        setState(() => _searchError = msg);
+        _term('Search error: $msg');
+        return;
+      }
+      final items = body is Map ? body['items'] as List? : null;
+      final results = <_ShopItem>[];
+      if (items != null) {
+        for (final it in items) {
+          if (it is! Map) continue;
+          final itemid = it['itemid'];
+          final shopid = it['shopid'];
+          final name = it['name'];
+          final price = it['price'];
+          if (itemid is! int || shopid is! int) continue;
+          if (name is! String || price is! num) continue;
+          results.add(_ShopItem(
+            name: name,
+            price: price.toDouble(),
+            imageUrl: it['image_url'] is String ? it['image_url'] as String : '',
+            sold: it['sold'] is int ? it['sold'] as int : 0,
+            location: it['location'] is String ? it['location'] as String : '',
+            rating: it['rating'] is num ? (it['rating'] as num).toDouble() : 0,
+            itemid: itemid,
+            shopid: shopid,
+          ));
+        }
+      }
+      setState(() => _searchResults = results);
+      _term('Ditemukan ${results.length} produk');
+      if (results.isEmpty) {
+        _showSnack('Tidak ada hasil untuk "$kw"');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _searchError = 'Backend tidak terhubung: $e');
+        _term('Gagal cari: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  String _formatEpoch(int epoch) {
+    final t = DateTime.fromMillisecondsSinceEpoch(epoch * 1000).toLocal();
+    final h = t.hour.toString().padLeft(2, '0');
+    final m = t.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  Future<void> _loadFlashSale() async {
+    setState(() {
+      _flashLoading = true;
+      _flashError = null;
+    });
+    _term('Muat flash sale via backend...');
+    try {
+      final res = await http
+          .get(Uri.parse('$_kBackendBase/api/flash_sale'))
+          .timeout(const Duration(seconds: 60));
+      _term('GET flash_sale -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['error'] != null) {
+        final msg = body['message'] is String ? body['message'] as String : 'Gagal';
+        setState(() => _flashError = msg);
+        _term('Flash sale error: $msg');
+        return;
+      }
+      final sessions = body is Map ? body['sessions'] as List? : null;
+      final current = body is Map ? body['current'] : null;
+      String? info;
+      if (current is Map) {
+        final st = current['start_time'];
+        final et = current['end_time'];
+        if (st is int && et is int) {
+          info = 'Sesi ${_formatEpoch(st)} - ${_formatEpoch(et)}';
+        }
+      }
+      if (info == null && sessions != null && sessions.isNotEmpty) {
+        info = '${sessions.length} sesi tersedia';
+      }
+      final items = body is Map ? body['items'] as List? : null;
+      final flashItems = <_FlashItem>[];
+      if (items != null) {
+        for (final it in items) {
+          if (it is! Map) continue;
+          final itemid = it['itemid'];
+          final shopid = it['shopid'];
+          final name = it['name'];
+          final price = it['price'];
+          if (itemid is! int || shopid is! int) continue;
+          if (name is! String || price is! num) continue;
+          flashItems.add(_FlashItem(
+            name: name,
+            price: price.toDouble(),
+            originalPrice: it['original_price'] is num
+                ? (it['original_price'] as num).toDouble()
+                : price.toDouble(),
+            discount: it['discount'] is num ? (it['discount'] as num).round() : 0,
+            imageUrl: it['image_url'] is String ? it['image_url'] as String : '',
+            sold: it['sold'] is int ? it['sold'] as int : 0,
+            stock: it['stock'] is int ? it['stock'] as int : 0,
+            location: it['location'] is String ? it['location'] as String : '',
+            rating: it['rating'] is num ? (it['rating'] as num).toDouble() : 0,
+            itemid: itemid,
+            shopid: shopid,
+          ));
+        }
+      }
+      setState(() {
+        _flashSessionInfo = info;
+        _flashItems = flashItems;
+      });
+      _term('Flash sale: ${flashItems.length} item');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _flashError = 'Backend tidak terhubung: $e');
+        _term('Gagal muat flash sale: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _flashLoading = false);
     }
   }
 
@@ -552,6 +816,360 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _buildSearchCard() {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Cari Produk',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _searchKeywordController,
+                    textInputAction: TextInputAction.search,
+                    decoration: const InputDecoration(
+                      hintText: 'contoh: iphone 13',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onSubmitted: (_) => _searchItems(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                DropdownButton<int>(
+                  value: _sortIndex,
+                  items: [
+                    for (var i = 0; i < _sortOptions.length; i++)
+                      DropdownMenuItem(value: i, child: Text(_sortOptions[i].label)),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setState(() => _sortIndex = v);
+                  },
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _searching ? null : _searchItems,
+                  icon: _searching
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.search),
+                  tooltip: 'Cari',
+                ),
+              ],
+            ),
+            if (_searchError != null) ...[
+              const SizedBox(height: 8),
+              Text(_searchError!,
+                  style: const TextStyle(fontSize: 12, color: Colors.red)),
+            ],
+            if (_searchResults.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text('${_searchResults.length} hasil — ketuk untuk memilih',
+                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
+              const SizedBox(height: 4),
+              Container(
+                height: 380,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: _searchResults.length,
+                  separatorBuilder: (_, _) =>
+                      Divider(height: 1, color: Colors.grey.shade200),
+                  itemBuilder: (context, i) {
+                    final item = _searchResults[i];
+                    return InkWell(
+                      onTap: () {
+                        _urlController.text = item.url;
+                        _showSnack('URL produk terisi: ${item.url}');
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: SizedBox(
+                                width: 56,
+                                height: 56,
+                                child: item.imageUrl.isEmpty
+                                    ? Container(
+                                        color: Colors.grey.shade200,
+                                        child: const Icon(Icons.image_not_supported,
+                                            color: Colors.grey),
+                                      )
+                                    : Image.network(
+                                        item.imageUrl,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) => Container(
+                                          color: Colors.grey.shade200,
+                                          child: const Icon(
+                                              Icons.image_not_supported,
+                                              color: Colors.grey),
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _formatRupiah(item.price),
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.orange.shade800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
+                                    children: [
+                                      if (item.rating > 0) ...[
+                                        const Icon(Icons.star,
+                                            size: 12, color: Colors.amber),
+                                        const SizedBox(width: 2),
+                                        Text(
+                                          item.rating.toStringAsFixed(1),
+                                          style: const TextStyle(
+                                              fontSize: 11, color: Colors.grey),
+                                        ),
+                                        const SizedBox(width: 8),
+                                      ],
+                                      Text(
+                                        'Terjual ${_formatSold(item.sold)}',
+                                        style: const TextStyle(
+                                            fontSize: 11, color: Colors.grey),
+                                      ),
+                                      const Spacer(),
+                                      if (item.location.isNotEmpty)
+                                        Text(
+                                          item.location,
+                                          style: const TextStyle(
+                                              fontSize: 11, color: Colors.grey),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFlashSaleCard() {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.bolt, color: Colors.orange),
+                const SizedBox(width: 6),
+                const Text('Flash Sale',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                const Spacer(),
+                if (_flashSessionInfo != null)
+                  Text(_flashSessionInfo!,
+                      style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _flashLoading ? null : _loadFlashSale,
+                  icon: _flashLoading
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh),
+                  tooltip: 'Muat flash sale',
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Item diskon dari sesi flash sale aktif/berikutnya — '
+              'ketuk untuk memilih, lalu Auto Beli.',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            if (_flashError != null) ...[
+              const SizedBox(height: 8),
+              Text(_flashError!,
+                  style: const TextStyle(fontSize: 12, color: Colors.red)),
+            ],
+            if (_flashItems.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Container(
+                height: 380,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: _flashItems.length,
+                  separatorBuilder: (_, _) =>
+                      Divider(height: 1, color: Colors.grey.shade200),
+                  itemBuilder: (context, i) {
+                    final item = _flashItems[i];
+                    return InkWell(
+                      onTap: () {
+                        _urlController.text = item.url;
+                        _showSnack('URL produk terisi: ${item.url}');
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Row(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: SizedBox(
+                                width: 56,
+                                height: 56,
+                                child: item.imageUrl.isEmpty
+                                    ? Container(
+                                        color: Colors.grey.shade200,
+                                        child: const Icon(Icons.image_not_supported,
+                                            color: Colors.grey),
+                                      )
+                                    : Image.network(
+                                        item.imageUrl,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) => Container(
+                                          color: Colors.grey.shade200,
+                                          child: const Icon(
+                                              Icons.image_not_supported,
+                                              color: Colors.grey),
+                                        ),
+                                      ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        _formatRupiah(item.price),
+                                        style: TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.orange.shade800,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      if (item.originalPrice > item.price)
+                                        Text(
+                                          _formatRupiah(item.originalPrice),
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.grey,
+                                            decoration:
+                                                TextDecoration.lineThrough,
+                                          ),
+                                        ),
+                                      if (item.discount > 0) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 4, vertical: 1),
+                                          decoration: BoxDecoration(
+                                            color: Colors.red.shade50,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            '-${item.discount}%',
+                                            style: const TextStyle(
+                                                fontSize: 11,
+                                                color: Colors.red,
+                                                fontWeight: FontWeight.bold),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
+                                    children: [
+                                      Text(
+                                        'Terjual ${_formatSold(item.sold)}',
+                                        style: const TextStyle(
+                                            fontSize: 11, color: Colors.grey),
+                                      ),
+                                      if (item.stock > 0) ...[
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          'Stok ${_formatSold(item.stock)}',
+                                          style: const TextStyle(
+                                              fontSize: 11, color: Colors.grey),
+                                        ),
+                                      ],
+                                      const Spacer(),
+                                      if (item.location.isNotEmpty)
+                                        Text(
+                                          item.location,
+                                          style: const TextStyle(
+                                              fontSize: 11, color: Colors.grey),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildTerminalCard() {
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
@@ -618,6 +1236,8 @@ class _HomePageState extends State<HomePage> {
             children: [
               _buildHeader(),
               _buildLoginCard(),
+              _buildSearchCard(),
+              _buildFlashSaleCard(),
               _buildProductCard(),
               _buildTerminalCard(),
             ],

@@ -1,0 +1,141 @@
+"""Tests for the Flask API (app.py) — endpoints, no browser."""
+
+import json
+import time
+
+import pytest
+
+import app as appmod
+import shopee
+import shopee_playwright as sw
+
+
+@pytest.fixture()
+def client():
+    appmod.app.config["TESTING"] = True
+    return appmod.app.test_client()
+
+
+def _fresh_cache_payload():
+    return {
+        "saved_at": time.time(),
+        "cookies": [
+            {"name": "SPC_CDS", "value": "x", "domain": ".shopee.co.id", "path": "/"},
+            {"name": "SPC_EC", "value": "y", "domain": ".shopee.co.id", "path": "/"},
+        ],
+        "cookie_string": "SPC_CDS=x; SPC_EC=y",
+    }
+
+
+def test_health_reports_status(client, monkeypatch, tmp_path):
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps(_fresh_cache_payload()))
+    monkeypatch.setattr(sw, "DEFAULT_CACHE_PATH", cache)
+    monkeypatch.setattr(shopee, "_load_cookies", lambda: "a=1")
+
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["has_cookies"] is True
+    assert body["cookie_status"] == "fresh"
+    assert body["has_spc_cds"] is True
+    assert body["has_spc_ec"] is True
+    assert isinstance(body["last_refresh_at"], str)  # ISO timestamp
+    assert body["last_refresh_at"].endswith("+00:00")
+    assert body["last_refresh_age_seconds"] >= 0
+    assert body["cookie_count"] == 2
+    assert isinstance(body["playwright_available"], bool)
+    assert isinstance(body["auto_refresh_enabled"], bool)
+    assert isinstance(body["refresh_failures"], int)
+    assert body["refresh_failures"] >= 0
+
+
+def test_health_reflects_auto_refresh_settings(client, monkeypatch, tmp_path):
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps(_fresh_cache_payload()))
+    monkeypatch.setattr(sw, "DEFAULT_CACHE_PATH", cache)
+    monkeypatch.setattr(shopee, "AUTO_REFRESH_ON_BLOCK", False)
+    body = client.get("/api/health").get_json()
+    assert body["auto_refresh_enabled"] is False
+
+
+def test_health_reports_stale_when_cache_old(client, monkeypatch, tmp_path):
+    payload = _fresh_cache_payload()
+    payload["saved_at"] = time.time() - sw.CACHE_TTL_SECONDS - 10
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps(payload))
+    monkeypatch.setattr(sw, "DEFAULT_CACHE_PATH", cache)
+    monkeypatch.setattr(shopee, "_load_cookies", lambda: "")
+
+    body = client.get("/api/health").get_json()
+    assert body["cookie_status"] == "stale"
+
+
+def test_health_reports_missing_when_no_cache(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(sw, "DEFAULT_CACHE_PATH", tmp_path / "absent.json")
+    monkeypatch.setattr(shopee, "_load_cookies", lambda: "")
+    body = client.get("/api/health").get_json()
+    assert body["cookie_status"] == "missing"
+    assert body["has_spc_cds"] is False
+
+
+def test_refresh_cookies_endpoint_success(client, monkeypatch):
+    def fake_refresh(**kw):
+        assert kw.get("force_refresh") is True
+        return {
+            "has_spc_cds": True,
+            "has_spc_ec": True,
+            "cookies": [{"name": "SPC_CDS", "value": "x"}],
+            "persisted": True,
+        }
+
+    monkeypatch.setattr(sw, "refresh_shopee_cookies", fake_refresh)
+    r = client.post("/api/refresh-cookies", json={})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["cookie_count"] == 1
+    assert body["has_spc_cds"] is True
+
+
+def test_refresh_cookies_endpoint_reports_missing_tokens(client, monkeypatch):
+    monkeypatch.setattr(
+        sw,
+        "refresh_shopee_cookies",
+        lambda **kw: {
+            "has_spc_cds": False,
+            "has_spc_ec": False,
+            "cookies": [],
+            "persisted": False,
+        },
+    )
+    r = client.post("/api/refresh-cookies", json={})
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is False
+
+
+def test_refresh_cookies_endpoint_runtime_error(client, monkeypatch):
+    def boom(**kw):
+        raise RuntimeError("playwright is not installed")
+
+    monkeypatch.setattr(sw, "refresh_shopee_cookies", boom)
+    r = client.post("/api/refresh-cookies", json={})
+    assert r.status_code == 502
+    assert r.get_json()["ok"] is False
+
+
+def test_refresh_cookies_endpoint_busy(client, monkeypatch):
+    monkeypatch.setattr(
+        sw,
+        "refresh_shopee_cookies",
+        lambda **kw: {
+            "busy": True,
+            "has_spc_cds": False,
+            "has_spc_ec": False,
+            "cookies": [],
+            "persisted": False,
+        },
+    )
+    r = client.post("/api/refresh-cookies", json={})
+    assert r.status_code == 409
+    assert r.get_json()["ok"] is False
