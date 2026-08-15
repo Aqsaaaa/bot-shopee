@@ -2,6 +2,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -139,3 +140,162 @@ def test_refresh_cookies_endpoint_busy(client, monkeypatch):
     r = client.post("/api/refresh-cookies", json={})
     assert r.status_code == 409
     assert r.get_json()["ok"] is False
+
+
+def test_reset_profile_endpoint(client, monkeypatch):
+    import shopee_browser
+
+    monkeypatch.setattr(
+        shopee_browser,
+        "reset_profile",
+        lambda: {
+            "ok": True,
+            "browser_closed": False,
+            "profile_deleted": True,
+            "message": "Profil browser di-reset.",
+        },
+    )
+    r = client.post("/api/reset-profile")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+
+
+def test_monitor_endpoint(client, monkeypatch):
+    """GET /api/monitor returns the monitor status + hot items."""
+    import shopee_monitor
+
+    fake = SimpleNamespace(
+        status=lambda: {
+            "enabled": True,
+            "interval": 15.0,
+            "max_price": 10000.0,
+            "hot_count": 1,
+        },
+        hot_items=lambda: [
+            {
+                "itemid": 1,
+                "shopid": 2,
+                "name": "Murah",
+                "price": 5000.0,
+                "image": "img1",
+                "url": "https://shopee.co.id/product/2/1",
+                "seen_at": "2026-08-13T00:00:00+00:00",
+            }
+        ],
+    )
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: fake)
+    r = client.get("/api/monitor")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["enabled"] is True
+    assert body["interval"] == 15.0
+    assert body["max_price"] == 10000.0
+    assert len(body["hot_items"]) == 1
+    assert body["hot_items"][0]["itemid"] == 1
+    assert body["hot_items"][0]["url"] == "https://shopee.co.id/product/2/1"
+
+
+def test_monitor_endpoint_disabled(client, monkeypatch):
+    """Monitor disabled -> enabled False and hot_items empty."""
+    import shopee_monitor
+
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: None)
+    r = client.get("/api/monitor")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["enabled"] is False
+    assert body["hot_items"] == []
+
+
+def test_checkout_endpoint(client, monkeypatch):
+    """POST /api/checkout looks the item up in the monitor's hot list and
+    passes it (with the monitor's max price) to trigger_checkout."""
+    import shopee_checkout
+    import shopee_monitor
+
+    hot_item = {
+        "itemid": 1,
+        "shopid": 2,
+        "name": "Murah",
+        "price": 5000.0,
+        "url": "https://shopee.co.id/product/2/1",
+    }
+    fake_mon = SimpleNamespace(
+        status=lambda: {"max_price": 10000.0},
+        hot_items=lambda: [hot_item],
+    )
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: fake_mon)
+    calls = []
+    monkeypatch.setattr(
+        shopee_checkout,
+        "trigger_checkout",
+        lambda item, max_price: calls.append((item, max_price))
+        or {"ok": True, "state": "running", "message": "Checkout dimulai"},
+    )
+
+    r = client.post("/api/checkout", json={"itemid": 1, "shopid": 2})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["state"] == "running"
+    assert len(calls) == 1
+    assert calls[0][0]["itemid"] == 1
+    assert calls[0][1] == 10000.0  # monitor's max price, not the module default
+
+
+def test_checkout_endpoint_missing_ids_400(client, monkeypatch):
+    """Missing/non-int itemid or shopid -> 400 bad_request."""
+    r = client.post("/api/checkout", json={})
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "bad_request"
+
+    r = client.post("/api/checkout", json={"itemid": "1", "shopid": 2})
+    assert r.status_code == 400
+
+    r = client.post("/api/checkout", json={"itemid": 1})
+    assert r.status_code == 400
+
+
+def test_checkout_endpoint_unknown_item(client, monkeypatch):
+    """Item not in the hot list -> 200 with ok:false (app error style)."""
+    import shopee_checkout
+    import shopee_monitor
+
+    fake_mon = SimpleNamespace(
+        status=lambda: {"max_price": 10000.0},
+        hot_items=lambda: [],
+    )
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: fake_mon)
+    monkeypatch.setattr(shopee_checkout, "trigger_checkout", lambda *a, **k: {})
+
+    r = client.post("/api/checkout", json={"itemid": 99, "shopid": 2})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is False
+    assert "tidak ditemukan" in body["message"]
+
+
+def test_checkout_status_endpoint(client, monkeypatch):
+    """GET /api/checkout/status returns the wrapper's state snapshot."""
+    import shopee_checkout
+
+    monkeypatch.setattr(
+        shopee_checkout,
+        "checkout_status",
+        lambda: {
+            "state": "waiting_user",
+            "item": {"itemid": 1, "shopid": 2},
+            "message": "Checkout siap — klik 'Buat Pesanan' di jendela browser untuk menyelesaikan",
+            "last_at": "2026-08-15T00:00:00+00:00",
+        },
+    )
+    r = client.get("/api/checkout/status")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["state"] == "waiting_user"
+    assert body["item"]["itemid"] == 1
+    assert "Buat Pesanan" in body["message"]
+    assert body["last_at"] is not None

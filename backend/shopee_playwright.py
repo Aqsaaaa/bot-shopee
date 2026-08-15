@@ -327,7 +327,11 @@ def _run_challenge(
             ):
                 try:
                     logger.info("navigating to %s (%s)", label, url)
-                    page.goto(url, wait_until="domcontentloaded", timeout=page_timeout_ms)
+                    # wait_until="commit": the WAF challenge page never fires
+                    # domcontentloaded, which made goto hang forever. "commit"
+                    # resolves as soon as the server responds; the challenge
+                    # JS runs during the settle window below.
+                    page.goto(url, wait_until="commit", timeout=page_timeout_ms)
                 except Exception as e:
                     logger.warning("⚠️ navigation to %s failed (%s)", url, e)
                     if label == "flash sale":
@@ -338,7 +342,7 @@ def _run_challenge(
                 # Fallback: the challenge also runs on the homepage.
                 logger.info("↩️ flash-sale page failed — waiting on the homepage instead")
                 try:
-                    page.goto(SHOPEE_HOME, wait_until="domcontentloaded", timeout=page_timeout_ms)
+                    page.goto(SHOPEE_HOME, wait_until="commit", timeout=page_timeout_ms)
                 except Exception as e:
                     logger.warning("⚠️ homepage fallback failed (%s) — continuing", e)
                 time.sleep(float(wait_seconds))
@@ -504,6 +508,9 @@ def main() -> None:
             cache_path=args.json,
             force_refresh=args.force,
         )
+    except KeyboardInterrupt:
+        logger.warning("⚠️ interrupted — previous cookies were kept untouched")
+        sys.exit(130)
     except RuntimeError as e:
         logger.error("❌ %s", e)
         sys.exit(1)

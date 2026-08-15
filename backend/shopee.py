@@ -60,6 +60,12 @@ JITTER_MIN, JITTER_MAX = 1.0, 2.5
 # disable (e.g. when playwright is not installed).
 AUTO_REFRESH_ON_BLOCK = os.environ.get("SHOPEE_AUTO_REFRESH", "1") == "1"
 
+# Browser-first routing: when playwright is installed, search/flash_sale go
+# through a real logged-in browser that intercepts the frontend's own API
+# responses — the only path that survives Shopee's WAF (curl_cffi is always
+# blocked). Set SHOPEE_BROWSER_MODE=curl to force the curl_cffi path.
+BROWSER_MODE = os.environ.get("SHOPEE_BROWSER_MODE", "auto").lower()
+
 # After a successful cookie refresh, wait this long before the retry so the
 # WAF registers the new session.
 REFRESH_RETRY_SETTLE_SECONDS = 2.0
@@ -337,6 +343,212 @@ def _is_blocked(body: dict) -> bool:
     return body.get("error") == BLOCK_ERROR
 
 
+def _normalize_search_items(body: dict) -> list[dict]:
+    """Normalize a search_items response body into the API's item shape."""
+    items = []
+    for it in body.get("items") or []:
+        ib = it.get("item_basic") or {}
+        itemid, shopid = ib.get("itemid"), ib.get("shopid")
+        name, price = ib.get("name"), ib.get("price")
+        if not isinstance(itemid, int) or not isinstance(shopid, int):
+            continue
+        if not isinstance(name, str) or not isinstance(price, int):
+            continue
+        image = ib.get("image")
+        items.append(
+            {
+                "name": name,
+                "price": price / 100000,
+                "image_url": f"https://down-id.img.susercontent.com/file/{image}"
+                if isinstance(image, str) and image
+                else "",
+                "sold": ib.get("historical_sold") if isinstance(ib.get("historical_sold"), int) else 0,
+                "location": ib.get("shop_location") if isinstance(ib.get("shop_location"), str) else "",
+                "rating": float(ib.get("rating_star") or 0),
+                "ctime": ib.get("ctime") if isinstance(ib.get("ctime"), int) else 0,
+                "itemid": itemid,
+                "shopid": shopid,
+                "url": f"{SHOPEE_BASE}/product/{shopid}/{itemid}",
+            }
+        )
+    return items
+
+
+def _normalize_flash_items(raw_items: list) -> list[dict]:
+    """Normalize a flash_sale_batch_get_items body into the API's item shape."""
+    items = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        itemid, shopid = it.get("itemid"), it.get("shopid")
+        name = it.get("name")
+        price = it.get("price")
+        if not isinstance(itemid, int) or not isinstance(shopid, int):
+            continue
+        if not isinstance(name, str) or not isinstance(price, int):
+            continue
+        original = it.get("price_before_discount") or it.get("original_price") or price
+        image = it.get("image")
+        items.append(
+            {
+                "name": name,
+                "price": price / 100000,
+                "original_price": original / 100000 if isinstance(original, int) else price / 100000,
+                "discount": it.get("discount") if isinstance(it.get("discount"), (int, float)) else 0,
+                "image_url": f"https://down-id.img.susercontent.com/file/{image}"
+                if isinstance(image, str) and image
+                else "",
+                "sold": it.get("historical_sold") if isinstance(it.get("historical_sold"), int) else 0,
+                "stock": it.get("stock") if isinstance(it.get("stock"), int) else 0,
+                "location": it.get("shop_location") if isinstance(it.get("shop_location"), str) else "",
+                "rating": float(it.get("rating_star") or 0),
+                "itemid": itemid,
+                "shopid": shopid,
+                "url": f"{SHOPEE_BASE}/product/{shopid}/{itemid}",
+            }
+        )
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Browser-first routing (shopee_browser.py)
+# ---------------------------------------------------------------------------
+
+def _browser_module():
+    """Lazily import the browser client module (it never imports playwright
+    itself). Returns None when the module is unavailable."""
+    try:
+        import shopee_browser
+        return shopee_browser
+    except ImportError:  # pragma: no cover - module ships with the backend
+        return None
+
+
+def _browser_mode_active() -> bool:
+    """True when search/flash_sale should go through the browser client:
+    SHOPEE_BROWSER_MODE != "curl" and playwright is installed."""
+    if BROWSER_MODE == "curl":
+        return False
+    sb = _browser_module()
+    return sb is not None and sb.is_available()
+
+
+def _browser_search(keyword: str, sort: str, limit: int) -> dict | None:
+    """Search through the browser client. Returns a normalized result dict
+    (ok or blocked) or None when the browser path failed and the curl path
+    should be tried instead."""
+    sb = _browser_module()
+    if sb is None:  # pragma: no cover - guarded by _browser_mode_active
+        return None
+    try:
+        result = sb.get_client().search(keyword, sort=sort, limit=limit)
+    except Exception as e:
+        logger.warning("⚠️ browser search failed (%s) — falling back to curl", e)
+        return None
+    if not result.get("ok"):
+        return {
+            "error": "blocked",
+            "message": result.get(
+                "message",
+                "Shopee memblokir sementara (rate-limit). Tunggu 5-10 menit lalu coba lagi.",
+            ),
+        }
+    body = result["body"]
+    if body.get("error"):
+        # The WAF serves error bodies (90309999) wrapped in HTTP 200 — an
+        # honest blocked result beats normalizing into an empty item list.
+        return {
+            "error": "blocked",
+            "message": f"Shopee memblokir sementara (error {body.get('error')}). "
+            "Tunggu beberapa saat lalu coba lagi.",
+        }
+    items = _normalize_search_items(body)[:limit]
+    # The SPA ignores URL sort params (always fires by=relevancy), so apply
+    # the requested sort client-side to keep the API contract intact.
+    by, order = SORT_PARAMS.get(sort, (None, None))
+    if by == "price":
+        items.sort(key=lambda i: i["price"], reverse=(order == "desc"))
+    elif by == "sales":
+        items.sort(key=lambda i: i["sold"], reverse=(order == "desc"))
+    elif by == "ctime":
+        items.sort(key=lambda i: i.get("ctime", 0), reverse=(order == "desc"))
+    return {"items": items, "total": body.get("total_count")}
+
+
+def _browser_flash_sale() -> dict | None:
+    """Flash-sale data through the browser client. Returns a result dict
+    (ok or blocked) or None when the browser path failed (curl fallback)."""
+    sb = _browser_module()
+    if sb is None:  # pragma: no cover - guarded by _browser_mode_active
+        return None
+    try:
+        result = sb.get_client().flash_sale()
+    except Exception as e:
+        logger.warning("⚠️ browser flash_sale failed (%s) — falling back to curl", e)
+        return None
+    if not result.get("ok"):
+        return {
+            "error": "blocked",
+            "message": result.get(
+                "message",
+                "Shopee memblokir sementara (rate-limit). Tunggu 5-10 menit lalu coba lagi.",
+            ),
+        }
+    captured = result["captured"]
+    sessions_body = captured.get("api/v4/flash_sale/get_all_sessions")
+    if not sessions_body:
+        return {
+            "error": "blocked",
+            "message": result.get(
+                "message",
+                "Shopee memblokir sementara (rate-limit). Tunggu 5-10 menit lalu coba lagi.",
+            ),
+        }
+    if sessions_body.get("error"):
+        # First captured endpoint gates the flow: a WAF error body here
+        # (HTTP 200 + error code) means the whole capture is a block.
+        return {
+            "error": "blocked",
+            "message": f"Shopee memblokir sementara (error {sessions_body.get('error')}). "
+            "Tunggu beberapa saat lalu coba lagi.",
+        }
+    itemids_body = captured.get("api/v4/flash_sale/get_all_itemids")
+    items_body = captured.get("api/v4/flash_sale/flash_sale_batch_get_items")
+
+    raw_sessions = sessions_body.get("sessions") or sessions_body.get("data") or []
+    sessions = [_normalize_session(s) for s in raw_sessions if isinstance(s, dict)]
+    current = _pick_session(sessions)
+    items = []
+    # itemids/items may legitimately be absent: the SPA only fires those
+    # calls when a flash-sale session exists.
+    if (
+        current
+        and current.get("promotionid")
+        and itemids_body is not None
+        and items_body is not None
+    ):
+        raw_ids = (
+            itemids_body.get("itemids")
+            or itemids_body.get("item_ids")
+            or itemids_body.get("items")
+            or []
+        )
+        itemids = [i for i in raw_ids if isinstance(i, int)][:20]
+        if itemids:
+            # Guard: the SPA fetched item IDs for the session it displayed;
+            # if that differs from the session we picked, don't mix them.
+            ids_promo = itemids_body.get("promotionid") or itemids_body.get("promotion_id")
+            if ids_promo is not None and ids_promo != current["promotionid"]:
+                logger.warning(
+                    "⚠️ SPA itemids are for a different session (%s != %s) — skipping items",
+                    ids_promo, current["promotionid"],
+                )
+            else:
+                raw_items = items_body.get("items") or items_body.get("data") or []
+                items = _normalize_flash_items(raw_items)
+    return {"sessions": sessions, "current": current, "items": items}
+
+
 # ---------------------------------------------------------------------------
 # Search
 # ---------------------------------------------------------------------------
@@ -356,6 +568,12 @@ def search(keyword: str, sort: str = "price_asc", limit: int = 30) -> dict:
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
+
+    if _browser_mode_active():
+        result = _browser_search(keyword, sort, limit)
+        if result is not None:
+            _cache_set(cache_key, result, 240)
+            return result
     _ensure_fresh_cookies()
 
     by, order = SORT_PARAMS.get(sort, (None, None))
@@ -389,31 +607,7 @@ def search(keyword: str, sort: str = "price_asc", limit: int = 30) -> dict:
         _cache_set(cache_key, result, 120)
         return result
 
-    items = []
-    for it in body.get("items") or []:
-        ib = it.get("item_basic") or {}
-        itemid, shopid = ib.get("itemid"), ib.get("shopid")
-        name, price = ib.get("name"), ib.get("price")
-        if not isinstance(itemid, int) or not isinstance(shopid, int):
-            continue
-        if not isinstance(name, str) or not isinstance(price, int):
-            continue
-        image = ib.get("image")
-        items.append(
-            {
-                "name": name,
-                "price": price / 100000,
-                "image_url": f"https://down-id.img.susercontent.com/file/{image}"
-                if isinstance(image, str) and image
-                else "",
-                "sold": ib.get("historical_sold") if isinstance(ib.get("historical_sold"), int) else 0,
-                "location": ib.get("shop_location") if isinstance(ib.get("shop_location"), str) else "",
-                "rating": float(ib.get("rating_star") or 0),
-                "itemid": itemid,
-                "shopid": shopid,
-                "url": f"{SHOPEE_BASE}/product/{shopid}/{itemid}",
-            }
-        )
+    items = _normalize_search_items(body)
 
     result = {"items": items, "total": body.get("total_count")}
     _cache_set(cache_key, result, 240)
@@ -453,6 +647,12 @@ def flash_sale() -> dict:
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
+
+    if _browser_mode_active():
+        result = _browser_flash_sale()
+        if result is not None:
+            _cache_set(cache_key, result, 240)
+            return result
     _ensure_fresh_cookies()
 
     try:
@@ -526,35 +726,4 @@ def _flash_items(promotionid) -> list[dict]:
         return []
 
     raw_items = detail.get("items") or detail.get("data") or []
-    items = []
-    for it in raw_items:
-        if not isinstance(it, dict):
-            continue
-        itemid, shopid = it.get("itemid"), it.get("shopid")
-        name = it.get("name")
-        price = it.get("price")
-        if not isinstance(itemid, int) or not isinstance(shopid, int):
-            continue
-        if not isinstance(name, str) or not isinstance(price, int):
-            continue
-        original = it.get("price_before_discount") or it.get("original_price") or price
-        image = it.get("image")
-        items.append(
-            {
-                "name": name,
-                "price": price / 100000,
-                "original_price": original / 100000 if isinstance(original, int) else price / 100000,
-                "discount": it.get("discount") if isinstance(it.get("discount"), (int, float)) else 0,
-                "image_url": f"https://down-id.img.susercontent.com/file/{image}"
-                if isinstance(image, str) and image
-                else "",
-                "sold": it.get("historical_sold") if isinstance(it.get("historical_sold"), int) else 0,
-                "stock": it.get("stock") if isinstance(it.get("stock"), int) else 0,
-                "location": it.get("shop_location") if isinstance(it.get("shop_location"), str) else "",
-                "rating": float(it.get("rating_star") or 0),
-                "itemid": itemid,
-                "shopid": shopid,
-                "url": f"{SHOPEE_BASE}/product/{shopid}/{itemid}",
-            }
-        )
-    return items
+    return _normalize_flash_items(raw_items)
