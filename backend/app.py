@@ -13,6 +13,8 @@ Endpoints:
     GET  /api/search            search items
     GET  /api/flash_sale        flash-sale sessions + items
     GET  /api/monitor           flash-sale monitor status + hot items
+    POST /api/monitor/settings  change monitor/auto-checkout settings at
+                                runtime (env vars are only initial defaults)
     POST /api/checkout          drive the browser to checkout (stops before
                                 the final "Buat Pesanan" click — user clicks)
     GET  /api/checkout/status   auto-checkout state (idle/running/waiting_user/failed)
@@ -172,21 +174,25 @@ def flash_sale():
 @app.get("/api/monitor")
 def monitor():
     """Flash-sale monitor status + hot items + auto-checkout state. When the
-    monitor is disabled (SHOPEE_MONITOR_ENABLED != 1) or playwright is
-    unavailable, enabled is False and hot_items is empty."""
+    monitor is disabled, enabled is False and hot_items is empty; the current
+    runtime settings are still reported so the UI can render the toggles."""
     try:
         import shopee_monitor
     except ImportError:  # pragma: no cover - module ships with the backend
         return jsonify(
             {"ok": True, "enabled": False, "interval": None,
-             "max_price": None, "hot_items": [],
+             "fast_interval": None, "max_price": None, "hot_items": [],
+             "auto_checkout": _auto_checkout_enabled(),
              "checkout": _checkout_status_or_empty()}
         )
     mon = shopee_monitor.get_monitor()
     if mon is None:
+        st = shopee_monitor.settings()
         return jsonify(
-            {"ok": True, "enabled": False, "interval": None,
-             "max_price": None, "hot_items": [],
+            {"ok": True, "enabled": st["enabled"], "interval": st["interval"],
+             "fast_interval": st["fast_interval"], "max_price": st["max_price"],
+             "hot_items": [],
+             "auto_checkout": _auto_checkout_enabled(),
              "checkout": _checkout_status_or_empty()}
         )
     status = mon.status()
@@ -195,11 +201,96 @@ def monitor():
             "ok": True,
             "enabled": status["enabled"],
             "interval": status["interval"],
+            "fast_interval": status["fast_interval"],
             "max_price": status["max_price"],
             "hot_items": mon.hot_items(),
+            "auto_checkout": _auto_checkout_enabled(),
             "checkout": _checkout_status_or_empty(),
         }
     )
+
+
+@app.post("/api/monitor/settings")
+def monitor_settings():
+    """Update monitor + auto-checkout settings at runtime. Body is a partial
+    JSON object: {"enabled": bool?, "interval": number?, "fast_interval":
+    number?, "max_price": number?, "auto_checkout": bool?} — any subset is
+    allowed.
+
+    Each present field is validated (interval 5-3600s, fast_interval 2-30s,
+    max_price >0 and ≤100_000_000, booleans must be bool) — 400 with an
+    Indonesian message on bad values. Enabling the monitor starts its poll
+    thread on demand; disabling stops it. Returns the applied settings."""
+    try:
+        import shopee_monitor
+        import shopee_checkout
+    except ImportError:  # pragma: no cover - module ships with the backend
+        return jsonify({"ok": False, "message": "monitor tidak tersedia"}), 500
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "message": "body harus berupa objek JSON"}), 400
+    if "interval" in body:
+        v = body["interval"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return jsonify(
+                {"ok": False, "message": "interval harus berupa angka (detik)"}
+            ), 400
+        if not 5 <= v <= 3600:
+            return jsonify(
+                {"ok": False, "message": "interval harus antara 5 dan 3600 detik"}
+            ), 400
+    if "fast_interval" in body:
+        v = body["fast_interval"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return jsonify(
+                {"ok": False, "message": "fast_interval harus berupa angka (detik)"}
+            ), 400
+        if not 2 <= v <= 30:
+            return jsonify(
+                {"ok": False, "message": "fast_interval harus antara 2 dan 30 detik"}
+            ), 400
+    if "max_price" in body:
+        v = body["max_price"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return jsonify(
+                {"ok": False, "message": "max_price harus berupa angka (Rupiah)"}
+            ), 400
+        if not 0 < v <= 100_000_000:
+            return jsonify(
+                {"ok": False, "message":
+                 "max_price harus lebih dari 0 dan maksimal 100.000.000"}
+            ), 400
+    for key in ("enabled", "auto_checkout"):
+        if key in body and not isinstance(body[key], bool):
+            return jsonify(
+                {"ok": False, "message": f"{key} harus berupa boolean"}
+            ), 400
+    try:
+        shopee_monitor.apply_settings(
+            {k: body[k] for k in ("enabled", "interval", "fast_interval", "max_price")
+             if k in body}
+        )
+    except ValueError as e:
+        return jsonify({"ok": False, "message": str(e)}), 400
+    if "auto_checkout" in body:
+        shopee_checkout.set_auto_checkout(body["auto_checkout"])
+    return jsonify(
+        {
+            "ok": True,
+            "settings": shopee_monitor.settings(),
+            "auto_checkout": shopee_checkout.auto_enabled(),
+        }
+    )
+
+
+def _auto_checkout_enabled() -> bool:
+    """Auto-checkout flag for the monitor payload. Lazy import; False when
+    the module is unavailable."""
+    try:
+        import shopee_checkout
+        return shopee_checkout.auto_enabled()
+    except ImportError:  # pragma: no cover - module ships with the backend
+        return False
 
 
 def _checkout_status_or_empty() -> dict:
@@ -231,7 +322,7 @@ def checkout():
             {"error": "bad_request", "message": "itemid dan shopid (int) wajib"}
         ), 400
     mon = shopee_monitor.get_monitor()
-    max_price = shopee_monitor.MAX_PRICE
+    max_price = shopee_monitor.settings()["max_price"]
     item = None
     if mon is not None:
         max_price = mon.status()["max_price"]

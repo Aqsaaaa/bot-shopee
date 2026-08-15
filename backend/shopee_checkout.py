@@ -13,8 +13,10 @@ blocks the browser executor.
 
 Triggers
 --------
-- The flash-sale monitor auto-triggers when SHOPEE_AUTOCHECKOUT_ENABLED=1
-  (default 0) for items priced at or below the monitor's max price.
+- The flash-sale monitor auto-triggers when auto-checkout is enabled (the
+  SHOPEE_AUTOCHECKOUT_ENABLED env var is only the initial default — it can be
+  toggled live via set_auto_checkout() / POST /api/monitor/settings) for items
+  priced at or below the monitor's max price.
 - POST /api/checkout triggers manually at any time.
 
 Price safety: trigger_checkout refuses items above max_price — the price
@@ -47,8 +49,13 @@ except ImportError:  # pragma: no cover - same bootstrap as shopee_browser
 
 logger = logging.getLogger("shopee.checkout")
 
-# Env knob, read at import (same style as shopee_browser.py).
+# Env knob, read at import — only the INITIAL default; the runtime value
+# lives in `_auto_enabled` (settable live via set_auto_checkout()).
 ENABLED = os.environ.get("SHOPEE_AUTOCHECKOUT_ENABLED", "0") == "1"
+
+# Runtime auto-checkout flag, guarded by `_auto_enabled_lock`.
+_auto_enabled = ENABLED
+_auto_enabled_lock = threading.Lock()
 
 # Module-level state, guarded by _lock:
 #   _state   one of idle | running | waiting_user | failed
@@ -63,8 +70,18 @@ _lock = threading.Lock()
 
 
 def auto_enabled() -> bool:
-    """True when SHOPEE_AUTOCHECKOUT_ENABLED=1 (read at import time)."""
-    return ENABLED
+    """True when auto-checkout is enabled. Runtime value — the env var is
+    only the initial default; set_auto_checkout() changes it live."""
+    with _auto_enabled_lock:
+        return _auto_enabled
+
+
+def set_auto_checkout(enabled: bool) -> None:
+    """Set the runtime auto-checkout flag. True makes the monitor auto-trigger
+    checkout for new hot items (still stops before the final click)."""
+    global _auto_enabled
+    with _auto_enabled_lock:
+        _auto_enabled = bool(enabled)
 
 
 def trigger_checkout(item: dict, max_price: float) -> dict:

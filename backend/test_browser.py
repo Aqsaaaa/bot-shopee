@@ -684,7 +684,15 @@ def test_browser_flash_sale_orchestrates(monkeypatch):
         {"itemid": 1, "shopid": 2, "name": "A", "price": 100000,
          "image": "img1", "historical_sold": 5, "stock": 10,
          "shop_location": "Jakarta", "rating_star": 4.5,
-         "price_before_discount": 200000, "discount": 50}]}
+         "price_before_discount": 200000, "discount": 50},
+        {"itemid": 2, "shopid": 2, "name": "Cheapest", "price": 50000,
+         "image": "img2", "historical_sold": 1, "stock": 3,
+         "shop_location": "Jakarta", "rating_star": 4.0,
+         "price_before_discount": 100000, "discount": 50},
+        {"itemid": 3, "shopid": 2, "name": "Priciest", "price": 300000,
+         "image": "img3", "historical_sold": 9, "stock": 20,
+         "shop_location": "Jakarta", "rating_star": 4.9,
+         "price_before_discount": 600000, "discount": 50}]}
     captured = {
         "api/v4/flash_sale/get_all_sessions": sessions_body,
         "api/v4/flash_sale/get_all_itemids": itemids_body,
@@ -696,10 +704,13 @@ def test_browser_flash_sale_orchestrates(monkeypatch):
                         lambda: SimpleNamespace(get_client=lambda: fake_client))
     out = shopee._browser_flash_sale()
     assert out["current"]["promotionid"] == 111
-    assert len(out["items"]) == 1
+    assert len(out["items"]) == 3
     assert out["items"][0]["price"] == 1.0
     assert out["items"][0]["original_price"] == 2.0
     assert out["items"][0]["url"] == "https://shopee.co.id/product/2/1"
+    # `cheapest` is the same normalized items, sorted by price ascending.
+    assert [i["name"] for i in out["cheapest"]] == ["Cheapest", "A", "Priciest"]
+    assert [i["price"] for i in out["cheapest"]] == [0.5, 1.0, 3.0]
 
 
 def test_browser_flash_sale_skips_mismatched_session_items(monkeypatch):

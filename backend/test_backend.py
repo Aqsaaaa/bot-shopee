@@ -169,7 +169,7 @@ def test_flash_sale_flow(monkeypatch):
                 ]
             }
         if "get_all_itemids" in url:
-            return {"itemids": [101]}
+            return {"itemids": [101, 102, 103]}
         return {}
 
     def fake_post(url, payload, *a, **kw):
@@ -183,7 +183,25 @@ def test_flash_sale_flow(monkeypatch):
                     "price_before_discount": 1000000,
                     "discount": 50,
                     "image": "img1",
-                }
+                },
+                {
+                    "itemid": 102,
+                    "shopid": 9,
+                    "name": "Cheapest",
+                    "price": 100000,
+                    "price_before_discount": 200000,
+                    "discount": 50,
+                    "image": "img2",
+                },
+                {
+                    "itemid": 103,
+                    "shopid": 9,
+                    "name": "Priciest",
+                    "price": 900000,
+                    "price_before_discount": 1800000,
+                    "discount": 50,
+                    "image": "img3",
+                },
             ]
         }
 
@@ -192,8 +210,57 @@ def test_flash_sale_flow(monkeypatch):
     shopee._cache.clear()
     result = shopee.flash_sale()
     assert result["current"]["promotionid"] == 2
-    assert len(result["items"]) == 1
+    assert len(result["items"]) == 3
     assert result["items"][0]["name"] == "Flash Item"
+    # `cheapest` is the same normalized items, sorted by price ascending.
+    assert [i["name"] for i in result["cheapest"]] == [
+        "Cheapest", "Flash Item", "Priciest",
+    ]
+    assert [i["price"] for i in result["cheapest"]] == [1.0, 5.0, 9.0]
+
+
+def test_flash_sale_cheapest_capped_at_20(monkeypatch):
+    """`cheapest` never exceeds 20 items even when the session has more."""
+    now = time.time()
+
+    def fake_get(url, *a, **kw):
+        if "get_all_sessions" in url:
+            return {
+                "sessions": [
+                    {"promotionid": 2, "start_time": now - 100, "end_time": now + 100},
+                ]
+            }
+        if "get_all_itemids" in url:
+            return {"itemids": list(range(1, 26))}
+        return {}
+
+    def fake_post(url, payload, *a, **kw):
+        return {
+            "items": [
+                {
+                    "itemid": i,
+                    "shopid": 9,
+                    "name": f"Item {i}",
+                    "price": (26 - i) * 100000,  # item 1 is the priciest
+                    "price_before_discount": 2000000,
+                    "discount": 50,
+                    "image": f"img{i}",
+                }
+                for i in range(1, 26)
+            ]
+        }
+
+    monkeypatch.setattr(shopee, "_get_json", fake_get)
+    monkeypatch.setattr(shopee, "_post_json", fake_post)
+    shopee._cache.clear()
+    result = shopee.flash_sale()
+    assert len(result["items"]) == 25
+    assert len(result["cheapest"]) == 20
+    # The 20 cheapest, ascending: item 25 (price 1.0) ... item 6 (price 20.0).
+    assert result["cheapest"][0]["name"] == "Item 25"
+    assert result["cheapest"][-1]["name"] == "Item 6"
+    prices = [i["price"] for i in result["cheapest"]]
+    assert prices == sorted(prices)
 
 
 # ---------------------------------------------------------------------------

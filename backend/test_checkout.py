@@ -17,18 +17,23 @@ import shopee_checkout
 
 @pytest.fixture(autouse=True)
 def _reset_state():
-    """Module-level checkout state must never leak across tests."""
+    """Module-level checkout state and the runtime auto flag must never leak
+    across tests."""
     with shopee_checkout._lock:
         shopee_checkout._state = "idle"
         shopee_checkout._item = None
         shopee_checkout._message = ""
         shopee_checkout._last_at = None
+    with shopee_checkout._auto_enabled_lock:
+        shopee_checkout._auto_enabled = shopee_checkout.ENABLED
     yield
     with shopee_checkout._lock:
         shopee_checkout._state = "idle"
         shopee_checkout._item = None
         shopee_checkout._message = ""
         shopee_checkout._last_at = None
+    with shopee_checkout._auto_enabled_lock:
+        shopee_checkout._auto_enabled = shopee_checkout.ENABLED
 
 
 def _item(itemid=1, shopid=2, price=5000.0):
@@ -126,11 +131,30 @@ def test_trigger_never_raises(monkeypatch):
 
 
 def test_auto_enabled_env(monkeypatch):
-    """SHOPEE_AUTOCHECKOUT_ENABLED=1 -> auto_enabled() True, else False."""
+    """SHOPEE_AUTOCHECKOUT_ENABLED is only the INITIAL default: the env value
+    at import time seeds the runtime flag. Verified with a fresh module load
+    (the module is imported before this test runs)."""
+    import importlib
+
     monkeypatch.setenv("SHOPEE_AUTOCHECKOUT_ENABLED", "1")
-    monkeypatch.setattr(shopee_checkout, "ENABLED", True)
+    importlib.reload(shopee_checkout)
     assert shopee_checkout.auto_enabled() is True
 
     monkeypatch.setenv("SHOPEE_AUTOCHECKOUT_ENABLED", "0")
-    monkeypatch.setattr(shopee_checkout, "ENABLED", False)
+    importlib.reload(shopee_checkout)
+    assert shopee_checkout.auto_enabled() is False
+
+
+def test_set_auto_checkout_runtime():
+    """The runtime flag overrides the env default live: with the env off the
+    default is False, and set_auto_checkout(True) flips auto_enabled() to
+    True without a restart."""
+    with shopee_checkout._auto_enabled_lock:
+        shopee_checkout._auto_enabled = shopee_checkout.ENABLED
+    assert shopee_checkout.auto_enabled() is False  # env default (off)
+
+    shopee_checkout.set_auto_checkout(True)
+    assert shopee_checkout.auto_enabled() is True
+
+    shopee_checkout.set_auto_checkout(False)
     assert shopee_checkout.auto_enabled() is False

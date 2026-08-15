@@ -17,6 +17,26 @@ def client():
     return appmod.app.test_client()
 
 
+@pytest.fixture(autouse=True)
+def _reset_runtime_settings():
+    """Runtime monitor/checkout settings (POST /api/monitor/settings mutates
+    module state) must never leak across tests."""
+    import shopee_monitor
+    import shopee_checkout
+
+    def restore():
+        shopee_monitor._settings["enabled"] = shopee_monitor.ENABLED
+        shopee_monitor._settings["interval"] = shopee_monitor.INTERVAL
+        shopee_monitor._settings["fast_interval"] = shopee_monitor.FAST_INTERVAL
+        shopee_monitor._settings["max_price"] = shopee_monitor.MAX_PRICE
+        with shopee_checkout._auto_enabled_lock:
+            shopee_checkout._auto_enabled = shopee_checkout.ENABLED
+
+    restore()
+    yield
+    restore()
+
+
 def _fresh_cache_payload():
     return {
         "saved_at": time.time(),
@@ -169,6 +189,7 @@ def test_monitor_endpoint(client, monkeypatch):
         status=lambda: {
             "enabled": True,
             "interval": 15.0,
+            "fast_interval": 3.0,
             "max_price": 10000.0,
             "hot_count": 1,
         },
@@ -191,6 +212,7 @@ def test_monitor_endpoint(client, monkeypatch):
     assert body["ok"] is True
     assert body["enabled"] is True
     assert body["interval"] == 15.0
+    assert body["fast_interval"] == 3.0
     assert body["max_price"] == 10000.0
     assert len(body["hot_items"]) == 1
     assert body["hot_items"][0]["itemid"] == 1
@@ -198,7 +220,8 @@ def test_monitor_endpoint(client, monkeypatch):
 
 
 def test_monitor_endpoint_disabled(client, monkeypatch):
-    """Monitor disabled -> enabled False and hot_items empty."""
+    """Monitor disabled -> enabled False and hot_items empty; the current
+    settings (not None) are still reported so the UI can render the toggles."""
     import shopee_monitor
 
     monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: None)
@@ -208,6 +231,129 @@ def test_monitor_endpoint_disabled(client, monkeypatch):
     assert body["ok"] is True
     assert body["enabled"] is False
     assert body["hot_items"] == []
+    assert body["interval"] == shopee_monitor.INTERVAL
+    assert body["fast_interval"] == shopee_monitor.FAST_INTERVAL
+    assert body["max_price"] == shopee_monitor.MAX_PRICE
+
+
+def test_monitor_endpoint_reports_auto_checkout(client, monkeypatch):
+    """GET /api/monitor includes the auto_checkout flag in both the running
+    and disabled response shapes."""
+    import shopee_monitor
+    from types import SimpleNamespace
+
+    fake = SimpleNamespace(
+        status=lambda: {
+            "enabled": True,
+            "interval": 15.0,
+            "fast_interval": 3.0,
+            "max_price": 10000.0,
+            "hot_count": 0,
+        },
+        hot_items=lambda: [],
+    )
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: fake)
+    monkeypatch.setattr(appmod, "_auto_checkout_enabled", lambda: True)
+    body = client.get("/api/monitor").get_json()
+    assert body["auto_checkout"] is True
+
+    monkeypatch.setattr(shopee_monitor, "get_monitor", lambda: None)
+    monkeypatch.setattr(appmod, "_auto_checkout_enabled", lambda: False)
+    body = client.get("/api/monitor").get_json()
+    assert body["enabled"] is False
+    assert body["auto_checkout"] is False
+
+
+def test_monitor_settings_endpoint_valid(client, monkeypatch):
+    """POST /api/monitor/settings with a full body applies the settings,
+    starts the monitor on enable / stops it on disable, and returns the
+    applied state. The monitor lifecycle helpers are stubbed so no real
+    browser thread starts."""
+    import shopee_monitor
+    import shopee_checkout
+
+    lifecycle = []
+    monkeypatch.setattr(
+        shopee_monitor, "start_monitor",
+        lambda: lifecycle.append("start") or None,
+    )
+    monkeypatch.setattr(
+        shopee_monitor, "stop_monitor",
+        lambda: lifecycle.append("stop") or None,
+    )
+
+    r = client.post(
+        "/api/monitor/settings",
+        json={
+            "enabled": True,
+            "interval": 10,
+            "fast_interval": 5,
+            "max_price": 5000,
+            "auto_checkout": True,
+        },
+    )
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["settings"]["enabled"] is True
+    assert body["settings"]["interval"] == 10.0
+    assert body["settings"]["fast_interval"] == 5.0
+    assert body["settings"]["max_price"] == 5000.0
+    assert body["auto_checkout"] is True
+    assert lifecycle == ["start"]
+    # Runtime state really changed behind the response.
+    assert shopee_monitor.settings()["interval"] == 10.0
+    assert shopee_monitor.settings()["fast_interval"] == 5.0
+    assert shopee_checkout.auto_enabled() is True
+
+    # Partial body: disabling stops the monitor and leaves other fields.
+    r = client.post("/api/monitor/settings", json={"enabled": False})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["settings"]["enabled"] is False
+    assert body["settings"]["interval"] == 10.0  # untouched
+    assert body["settings"]["fast_interval"] == 5.0  # untouched
+    assert body["auto_checkout"] is True  # untouched
+    assert lifecycle == ["start", "stop"]
+
+
+def test_monitor_settings_endpoint_invalid(client, monkeypatch):
+    """Out-of-range or wrong-typed values -> 400 with an Indonesian message,
+    and nothing is applied."""
+    import shopee_monitor
+
+    monkeypatch.setattr(shopee_monitor, "start_monitor", lambda: None)
+    monkeypatch.setattr(shopee_monitor, "stop_monitor", lambda: None)
+
+    r = client.post("/api/monitor/settings", json={"interval": 1})
+    assert r.status_code == 400
+    body = r.get_json()
+    assert body["ok"] is False
+    assert "interval" in body["message"]
+
+    for bad in (
+        {"interval": 3601},
+        {"interval": "10"},
+        {"fast_interval": 1},
+        {"fast_interval": 31},
+        {"fast_interval": "3"},
+        {"max_price": 0},
+        {"max_price": 100_000_001},
+        {"max_price": "5000"},
+        {"enabled": "ya"},
+        {"auto_checkout": 1},
+    ):
+        r = client.post("/api/monitor/settings", json=bad)
+        assert r.status_code == 400, f"expected 400 for {bad}"
+        assert r.get_json()["ok"] is False
+
+    # Nothing was applied by the rejected calls.
+    s = shopee_monitor.settings()
+    assert s["enabled"] == shopee_monitor.ENABLED
+    assert s["interval"] == shopee_monitor.INTERVAL
+    assert s["fast_interval"] == shopee_monitor.FAST_INTERVAL
+    assert s["max_price"] == shopee_monitor.MAX_PRICE
 
 
 def test_checkout_endpoint(client, monkeypatch):

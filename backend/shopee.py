@@ -546,7 +546,12 @@ def _browser_flash_sale() -> dict | None:
             else:
                 raw_items = items_body.get("items") or items_body.get("data") or []
                 items = _normalize_flash_items(raw_items)
-    return {"sessions": sessions, "current": current, "items": items}
+    return {
+        "sessions": sessions,
+        "current": current,
+        "items": items,
+        "cheapest": sorted(items, key=lambda i: i["price"])[:20],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +693,12 @@ def flash_sale() -> dict:
     if current and current.get("promotionid"):
         items = _flash_items(current["promotionid"])
 
-    result = {"sessions": sessions, "current": current, "items": items}
+    result = {
+        "sessions": sessions,
+        "current": current,
+        "items": items,
+        "cheapest": sorted(items, key=lambda i: i["price"])[:20],
+    }
     _cache_set(cache_key, result, 240)
     return result
 
