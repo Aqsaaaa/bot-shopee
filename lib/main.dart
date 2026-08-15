@@ -115,6 +115,8 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _urlController = TextEditingController();
   final TextEditingController _selVarianController = TextEditingController();
   final TextEditingController _searchKeywordController = TextEditingController();
+  final TextEditingController _maxPriceController = TextEditingController();
+  final FocusNode _maxPriceFocus = FocusNode();
 
   String? _username;
   String? _loginInfo;
@@ -136,12 +138,17 @@ class _HomePageState extends State<HomePage> {
   String? _flashError;
   String? _flashSessionInfo;
   List<_FlashItem> _flashItems = const [];
+  List<_FlashItem> _cheapestItems = const [];
+  bool _cheapestView = false;
 
   List<Map<String, dynamic>> _hotItems = [];
   bool _monitorLoading = false;
   String? _monitorInfo;
   Timer? _monitorTimer;
   Map<String, dynamic> _checkoutStatus = const {};
+  bool _monitorEnabled = false;
+  bool _autoCheckoutEnabled = false;
+  bool _savingSettings = false;
 
   String _cookies = '';
 
@@ -161,6 +168,8 @@ class _HomePageState extends State<HomePage> {
     _urlController.dispose();
     _selVarianController.dispose();
     _searchKeywordController.dispose();
+    _maxPriceController.dispose();
+    _maxPriceFocus.dispose();
     super.dispose();
   }
 
@@ -484,6 +493,39 @@ class _HomePageState extends State<HomePage> {
     return '$h:$m';
   }
 
+  /// Parse a raw flash-sale item list (the `items` or `cheapest` field of
+  /// /api/flash_sale) into [_FlashItem]s, skipping malformed entries.
+  List<_FlashItem> _parseFlashItems(List? items) {
+    final flashItems = <_FlashItem>[];
+    if (items != null) {
+      for (final it in items) {
+        if (it is! Map) continue;
+        final itemid = it['itemid'];
+        final shopid = it['shopid'];
+        final name = it['name'];
+        final price = it['price'];
+        if (itemid is! int || shopid is! int) continue;
+        if (name is! String || price is! num) continue;
+        flashItems.add(_FlashItem(
+          name: name,
+          price: price.toDouble(),
+          originalPrice: it['original_price'] is num
+              ? (it['original_price'] as num).toDouble()
+              : price.toDouble(),
+          discount: it['discount'] is num ? (it['discount'] as num).round() : 0,
+          imageUrl: it['image_url'] is String ? it['image_url'] as String : '',
+          sold: it['sold'] is int ? it['sold'] as int : 0,
+          stock: it['stock'] is int ? it['stock'] as int : 0,
+          location: it['location'] is String ? it['location'] as String : '',
+          rating: it['rating'] is num ? (it['rating'] as num).toDouble() : 0,
+          itemid: itemid,
+          shopid: shopid,
+        ));
+      }
+    }
+    return flashItems;
+  }
+
   Future<void> _loadFlashSale() async {
     setState(() {
       _flashLoading = true;
@@ -516,38 +558,14 @@ class _HomePageState extends State<HomePage> {
         info = '${sessions.length} sesi tersedia';
       }
       final items = body is Map ? body['items'] as List? : null;
-      final flashItems = <_FlashItem>[];
-      if (items != null) {
-        for (final it in items) {
-          if (it is! Map) continue;
-          final itemid = it['itemid'];
-          final shopid = it['shopid'];
-          final name = it['name'];
-          final price = it['price'];
-          if (itemid is! int || shopid is! int) continue;
-          if (name is! String || price is! num) continue;
-          flashItems.add(_FlashItem(
-            name: name,
-            price: price.toDouble(),
-            originalPrice: it['original_price'] is num
-                ? (it['original_price'] as num).toDouble()
-                : price.toDouble(),
-            discount: it['discount'] is num ? (it['discount'] as num).round() : 0,
-            imageUrl: it['image_url'] is String ? it['image_url'] as String : '',
-            sold: it['sold'] is int ? it['sold'] as int : 0,
-            stock: it['stock'] is int ? it['stock'] as int : 0,
-            location: it['location'] is String ? it['location'] as String : '',
-            rating: it['rating'] is num ? (it['rating'] as num).toDouble() : 0,
-            itemid: itemid,
-            shopid: shopid,
-          ));
-        }
-      }
+      final cheapest = body is Map ? body['cheapest'] as List? : null;
       setState(() {
         _flashSessionInfo = info;
-        _flashItems = flashItems;
+        _flashItems = _parseFlashItems(items);
+        _cheapestItems = _parseFlashItems(cheapest);
       });
-      _term('Flash sale: ${flashItems.length} item');
+      _term('Flash sale: ${_flashItems.length} item'
+          ' (${_cheapestItems.length} termurah)');
     } catch (e) {
       if (mounted) {
         setState(() => _flashError = 'Backend tidak terhubung: $e');
@@ -586,11 +604,21 @@ class _HomePageState extends State<HomePage> {
         }
       }
       final checkout = body is Map ? body['checkout'] : null;
+      final enabled = body is Map ? body['enabled'] : null;
+      final autoCheckout = body is Map ? body['auto_checkout'] : null;
+      final maxPrice = body is Map ? body['max_price'] : null;
       setState(() {
         _hotItems = hotItems;
         _checkoutStatus = checkout is Map
             ? Map<String, dynamic>.from(checkout)
             : const {};
+        if (enabled is bool) _monitorEnabled = enabled;
+        if (autoCheckout is bool) _autoCheckoutEnabled = autoCheckout;
+        // Don't clobber what the user is typing in the price field.
+        if (maxPrice is num && !_maxPriceFocus.hasFocus) {
+          final txt = maxPrice.toDouble().round().toString();
+          if (_maxPriceController.text != txt) _maxPriceController.text = txt;
+        }
       });
       _term('Monitor: ${hotItems.length} item murah');
     } catch (e) {
@@ -601,6 +629,55 @@ class _HomePageState extends State<HomePage> {
     } finally {
       if (mounted) setState(() => _monitorLoading = false);
     }
+  }
+
+  /// Send one or more monitor settings changes to the backend. Optimistic
+  /// callers already flipped their toggle locally; after the save we re-fetch
+  /// `/api/monitor` so the card always reflects server truth. Rapid taps are
+  /// debounced via [_savingSettings].
+  Future<void> _saveSettings(Map<String, dynamic> changes) async {
+    if (_savingSettings) return;
+    setState(() => _savingSettings = true);
+    _term('Simpan pengaturan monitor: $changes');
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$_kBackendBase/api/monitor/settings'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(changes),
+          )
+          .timeout(const Duration(seconds: 10));
+      _term('Backend monitor/settings -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['ok'] == true) {
+        _term('Pengaturan monitor disimpan');
+      } else {
+        final msg = body is Map && body['message'] is String
+            ? body['message'] as String
+            : 'Gagal simpan pengaturan monitor';
+        _showSnack(msg);
+        _term('Simpan pengaturan gagal: $msg');
+      }
+      await _loadMonitor(); // reflect server truth (also reverts on error)
+    } catch (e) {
+      if (mounted) {
+        _showSnack('Backend tidak terhubung: $e');
+        _term('Gagal simpan pengaturan: $e');
+        await _loadMonitor();
+      }
+    } finally {
+      if (mounted) setState(() => _savingSettings = false);
+    }
+  }
+
+  void _submitMaxPrice() {
+    final raw = _maxPriceController.text.trim().replaceAll('.', '');
+    final v = double.tryParse(raw);
+    if (v == null || v <= 0) {
+      _showSnack('Harga maksimal harus angka positif');
+      return;
+    }
+    _saveSettings({'max_price': v});
   }
 
   Future<void> _triggerCheckout(Map<String, dynamic> item) async {
@@ -1170,6 +1247,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildFlashSaleCard() {
+    // The list shown depends on the "Termurah" toggle: the backend's
+    // `cheapest` (top 20 by price asc) or the default Shopee order.
+    final displayItems = _cheapestView ? _cheapestItems : _flashItems;
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       child: Padding(
@@ -1212,7 +1292,25 @@ class _HomePageState extends State<HomePage> {
               Text(_flashError!,
                   style: const TextStyle(fontSize: 12, color: Colors.red)),
             ],
-            if (_flashItems.isNotEmpty) ...[
+            if (_cheapestItems.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  FilterChip(
+                    label: const Text('Termurah'),
+                    selected: _cheapestView,
+                    onSelected: (v) => setState(() => _cheapestView = v),
+                  ),
+                  const SizedBox(width: 8),
+                  FilterChip(
+                    label: const Text('Default'),
+                    selected: !_cheapestView,
+                    onSelected: (v) => setState(() => _cheapestView = !v),
+                  ),
+                ],
+              ),
+            ],
+            if (displayItems.isNotEmpty) ...[
               const SizedBox(height: 12),
               Container(
                 height: 380,
@@ -1221,11 +1319,11 @@ class _HomePageState extends State<HomePage> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: ListView.separated(
-                  itemCount: _flashItems.length,
+                  itemCount: displayItems.length,
                   separatorBuilder: (_, _) =>
                       Divider(height: 1, color: Colors.grey.shade200),
                   itemBuilder: (context, i) {
-                    final item = _flashItems[i];
+                    final item = displayItems[i];
                     return InkWell(
                       onTap: () {
                         _urlController.text = item.url;
@@ -1383,6 +1481,67 @@ class _HomePageState extends State<HomePage> {
               'di-poll otomatis dari backend tiap beberapa detik. '
               'Ketuk item untuk checkout (berhenti sebelum klik "Buat Pesanan").',
               style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Switch(
+                  value: _monitorEnabled,
+                  onChanged: _savingSettings
+                      ? null
+                      : (v) {
+                          setState(() => _monitorEnabled = v);
+                          _saveSettings({'enabled': v});
+                        },
+                ),
+                const SizedBox(width: 4),
+                const Expanded(
+                  child: Text('Monitor aktif',
+                      style: TextStyle(fontSize: 13)),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Switch(
+                  value: _autoCheckoutEnabled,
+                  onChanged: _savingSettings
+                      ? null
+                      : (v) {
+                          setState(() => _autoCheckoutEnabled = v);
+                          _saveSettings({'auto_checkout': v});
+                        },
+                ),
+                const SizedBox(width: 4),
+                const Expanded(
+                  child: Text('Auto-checkout',
+                      style: TextStyle(fontSize: 13)),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text('Harga maksimal (Rp)',
+                      style: TextStyle(fontSize: 13)),
+                ),
+                SizedBox(
+                  width: 140,
+                  child: TextField(
+                    controller: _maxPriceController,
+                    focusNode: _maxPriceFocus,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                      contentPadding: EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 6),
+                    ),
+                    onSubmitted: (_) => _submitMaxPrice(),
+                  ),
+                ),
+              ],
             ),
             if (_checkoutStatus.isNotEmpty) ...[
               const SizedBox(height: 8),

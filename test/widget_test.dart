@@ -11,6 +11,7 @@ void main() {
     expect(find.text('Cari Produk'), findsOneWidget);
     expect(find.text('Cek URL Produk'), findsOneWidget);
     expect(find.text('Masuk'), findsOneWidget);
-    expect(find.byType(TextField), findsNWidgets(4));
+    // cookie, URL produk, varian, kata kunci, harga maksimal monitor
+    expect(find.byType(TextField), findsNWidgets(5));
   });
 }
