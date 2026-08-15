@@ -19,8 +19,62 @@ python app.py          # → http://127.0.0.1:8000
 
 **Rule: always run everything through the venv** (`source backend/.venv/bin/activate`
 first, or call `backend/.venv/bin/python`). The Flask app imports `playwright`
-lazily for auto-refresh; if it runs under a different Python, `playwright_available`
-stays `false` and auto-refresh silently disables.
+lazily for the browser path; if it runs under a different Python,
+`playwright_available` stays `false` and the backend silently falls back to
+curl_cffi.
+
+## 2. How the browser path works
+
+With `SHOPEE_BROWSER_MODE=auto` (default) and playwright installed, uncached
+requests open a real **headed** Chromium with a persistent profile
+(`backend/.browser-profile/`, git-ignored) and capture the SPA's own API
+responses. This is the most WAF-proof way to talk to Shopee — the site sees a
+genuine browser session, not a bot.
+
+- **Session**: the profile is seeded from `backend/cookies.txt` (the same
+  session the Flutter app stores via `POST /api/cookies`). It re-seeds
+  automatically whenever `cookies.txt` is newer than the last seed — insert a
+  fresh cookie and the next request picks it up.
+- **Captcha / verification wall**: when the WAF shows the traffic-verification
+  page, the bot detects it (URL contains `verify/traffic` or `captcha`), waits
+  up to `SHOPEE_BROWSER_WALL_WAIT` seconds, and **auto-continues** the moment
+  you solve the captcha in the browser window. No restart needed.
+- **Flash sale** is captured in two phases (sessions, then itemids + items);
+  a partial capture still returns what the SPA loaded.
+- **Failure modes**: a detected block returns an honest
+  `{"error": "blocked"}` (HTTP 429) with a captcha-aware message; browser
+  exceptions fall back to the curl_cffi path automatically.
+- Force the old path with `SHOPEE_BROWSER_MODE=curl` (no browser at all).
+
+### Flash-sale monitor (optional)
+
+The monitor (`SHOPEE_MONITOR_ENABLED=1`) runs a background thread that polls
+the flash sale for ultra-cheap items and collects them as "hot" (items priced
+at or below `SHOPEE_MONITOR_MAX_PRICE`, default Rp 10.000, never re-flagged,
+capped at 50). It polls the browser client **directly** — bypassing the 300s
+result cache, because stale data is useless for flash-sale items that sell out
+in seconds — and surfaces the list via `GET /api/monitor`; the Flutter app
+polls that endpoint every 5s and shows the hot items. It only *watches*: it
+never buys anything. **WAF note**: each poll is a real page load through the
+browser; aggressive intervals can re-trigger the traffic-verification flag
+(seen as a 24h block). Keep `SHOPEE_MONITOR_INTERVAL` at 15s or higher and
+tune it up if the WAF starts flagging.
+
+### Auto-checkout (optional — stops before the final click)
+
+With `SHOPEE_AUTOCHECKOUT_ENABLED=1`, the monitor auto-triggers checkout for
+each new hot item (price ≤ `SHOPEE_MONITOR_MAX_PRICE`); you can also trigger
+it manually at any time via `POST /api/checkout` or by tapping a hot item in
+the Flutter Monitor card. What happens: the browser navigates to the product
+page, clicks **"Beli Sekarang"**, waits for the checkout URL, and **stops** —
+state becomes `waiting_user` and the browser executor is freed. **You** click
+**"Buat Pesanan"** in the browser window to place the order; the final click
+is never automated. The order uses the account's **default address and
+payment method** (make sure ShopeePay balance or COD is set). Check the state
+via `GET /api/checkout/status` or the Monitor card (green = waiting for you,
+red = failed). **ToS / ban risk**: bot-assisted purchasing violates Shopee's
+ToS and can get the account banned; checkout captcha/OTP may still need a
+human. Use at your own risk.
 
 ## 2. First run: mint the challenge tokens
 
@@ -48,7 +102,7 @@ python -m backend.shopee_playwright --force --show-cookies
 curl http://127.0.0.1:8000/api/health
 ```
 
-Expect (after a successful mint):
+Expect (with playwright installed):
 
 ```json
 {
@@ -56,14 +110,17 @@ Expect (after a successful mint):
   "has_spc_cds": true,
   "has_spc_ec": true,
   "playwright_available": true,
+  "browser_available": true,
+  "browser_mode": "auto",
   "auto_refresh_enabled": true,
   "refresh_failures": 0
 }
 ```
 
+`browser_available: true` means search/flash-sale go through the browser path.
 Before the first mint you'll see `cookie_status: "missing"` — that is fine.
 `has_cookies` refers to the manual `cookies.txt` session; `cookie_status` and
-the token flags refer to the refresh cache.
+the token flags refer to the refresh cache (curl-fallback machinery).
 
 ## 4. Deploy
 
@@ -84,17 +141,28 @@ retries. Three consecutive refresh failures disable auto-refresh until restart
 | GET | `/api/health` | Status above |
 | POST | `/api/refresh-cookies` | `{"headless": false}` to watch. 502 = playwright/chromium missing, 409 = refresh already running |
 | POST | `/api/cookies` | Store a manual session: `{"cookies": "a=1; b=2"}` |
+| POST | `/api/reset-profile` | Close the browser + delete the profile; next request starts fresh (re-seeds from `cookies.txt`) |
 | GET | `/api/search?q=...` | Search items |
 | GET | `/api/flash_sale` | Flash-sale sessions + items |
+| GET | `/api/monitor` | Monitor status (`enabled`/`interval`/`max_price`) + `hot_items` + `checkout` state (empty when disabled) |
+| POST | `/api/checkout` | Drive the browser to checkout for a hot item: `{"itemid": 1, "shopid": 2}`. Stops before "Buat Pesanan" — you click it in the window. 400 on missing ids; 200 with `ok:false` when busy or item unknown |
+| GET | `/api/checkout/status` | Auto-checkout state (`idle`/`running`/`waiting_user`/`failed`) + item + message + `last_at` |
 
 ## 6. Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `SHOPEE_BROWSER_MODE` | `auto` | `auto`/`browser`/`curl` — when to use the browser path |
+| `SHOPEE_HEADLESS` | `0` (browser client) / `1` (refresh) | `1` hides the browser window; headed is more WAF-proof |
+| `SHOPEE_BROWSER_TIMEOUT` | `60` | Seconds to wait for the SPA's API responses |
+| `SHOPEE_BROWSER_WALL_WAIT` | `90` | Extra wait when the captcha/verification wall appears |
 | `SHOPEE_AUTO_REFRESH` | `1` | Auto-refresh on block. `0` disables |
-| `SHOPEE_HEADLESS` | `1` | `0` shows the browser during refreshes |
 | `SHOPEE_COOKIE_TTL` | `300` | Cache lifetime in seconds |
 | `SHOPEE_REFRESH_ATTEMPTS` | `3` | Browser runs per refresh until tokens appear |
+| `SHOPEE_MONITOR_ENABLED` | `0` | `1` turns on the flash-sale monitor (background thread) |
+| `SHOPEE_MONITOR_INTERVAL` | `15` | Seconds between monitor polls — keep ≥15 to avoid re-triggering the WAF |
+| `SHOPEE_MONITOR_MAX_PRICE` | `10000` | Rupiah threshold; items at or below this are flagged as "hot" |
+| `SHOPEE_AUTOCHECKOUT_ENABLED` | `0` | `1` auto-triggers checkout for hot items (stops before the final "Buat Pesanan" click — you finish in the browser) |
 
 ## 7. Troubleshooting
 
@@ -111,9 +179,17 @@ retries. Three consecutive refresh failures disable auto-refresh until restart
   log in to Shopee manually in Chrome, copy `cookies.txt` fresh, and re-mint.
 - **CLI says `❌ no SPC_CDS/SPC_EC after N attempts`** — previous cookies were
   kept; run again headed with a longer `--wait`.
+- **Browser path returns `blocked` with a captcha message** — the WAF flagged
+  the IP/account (the same captcha appears in your normal browser). Solve it
+  in the browser window (the bot auto-continues), or wait it out (hours to a
+  day), or switch network (VPN/mobile hotspot). If the flag persists, delete
+  the profile (`rm -rf backend/.browser-profile/`, or programmatically via
+  `POST /api/reset-profile`) so the next run starts fresh.
+- **Browser path returns `blocked` with a rate-limit message** — genuine
+  rate-limiting; wait 5–10 minutes and retry.
 
 ## 8. Security
 
-`backend/cookies.txt` and `backend/cookies_cache.json` contain live session
-credentials and are git-ignored. They are never committed; re-capture them on
-any new machine.
+`backend/cookies.txt`, `backend/cookies_cache.json` and
+`backend/.browser-profile/` contain live session credentials and are
+git-ignored. They are never committed; re-capture them on any new machine.

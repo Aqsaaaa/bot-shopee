@@ -4,9 +4,11 @@ Flutter UI + Python backend for Shopee flash-sale search and monitoring.
 
 ## Backend (`backend/`)
 
-Flask API (port 8000) that talks to Shopee with a Chrome-impersonating TLS
-stack (`curl_cffi`) and auto-refreshes the session when Shopee's JS challenge
-blocks it.
+Flask API (port 8000) that talks to Shopee. Primary path: a **real headed
+browser** (persistent profile, your logged-in session) whose own API calls are
+captured via response interception — Shopee's WAF sees a genuine browser, not
+a bot. Fallback path: `curl_cffi` (Chrome-impersonating TLS) with automatic
+session refresh when Shopee's JS challenge blocks it.
 
 ### Setup
 
@@ -28,34 +30,109 @@ python -m playwright install chromium
 python app.py   # serves 127.0.0.1:8000
 ```
 
-Run tests (54 tests, hermetic — no real browser):
+Run tests (hermetic — no real browser):
 
 ```bash
 python -m pytest backend/ -q
 ```
 
 The backend works without Playwright too — it just logs a warning and keeps
-using the manually stored session (`backend/cookies.txt`). Auto-refresh is a
-bonus, not a requirement. Manual session and challenge-token cache are git-ignored.
+using the curl_cffi path with the manually stored session
+(`backend/cookies.txt`). The browser is a bonus, not a requirement. Manual
+session and browser profile are git-ignored.
+
+### Browser-first routing
+
+By default (`SHOPEE_BROWSER_MODE=auto`) uncached requests go through a real
+headed Chromium with a persistent profile (`backend/.browser-profile/`):
+
+```
+request to /api/search or /api/flash_sale
+        │
+        ▼
+ cache hit? ──yes──▶ return cached result (no Shopee traffic)
+        │no
+        ▼
+ browser available? (playwright installed && mode != curl)
+        │yes                                          │no
+        ▼                                             ▼
+ open profile browser → navigate to the real page →   curl_cffi path
+ capture the SPA's own API responses (interception)   (auto-refresh, below)
+        │
+        ▼
+ 90309999/captcha wall? ──yes──▶ wait up to SHOPEE_BROWSER_WALL_WAIT,
+        │no                       auto-continue once the user solves it
+        ▼
+ normalize → cache → return
+```
+
+- **Profile & cookies**: the profile is seeded from `backend/cookies.txt`
+  (kept in sync with the app's `/api/cookies`), and re-seeds automatically
+  whenever `cookies.txt` is newer than the last seed.
+- **Reset**: `POST /api/reset-profile` is the explicit clean slate — it
+  closes the browser and deletes the profile; the next request starts fresh
+  (re-seeds from `cookies.txt`).
+- **Headed by default**: `SHOPEE_HEADLESS=0` is the browser client's default
+  because Shopee's WAF flags headless Chromium. The verification wall is
+  detected by URL (`verify/traffic`, `captcha`); the bot waits and continues
+  automatically once you solve it in the window.
+- **Flash sale** is captured in two phases (sessions → itemids + items), so a
+  partial capture still returns what the SPA loaded.
+- **Sorting**: the SPA ignores URL sort params, so browser results are sorted
+  client-side (price / sales / recency) to keep the API contract.
+- Browser exceptions fall back to the curl_cffi path; a detected block returns
+  an honest 429-style `{"error": "blocked"}` result instead.
 
 ### Environment variables
 
 | Variable                 | Default | Purpose                                                        |
 |--------------------------|---------|----------------------------------------------------------------|
+| `SHOPEE_BROWSER_MODE`    | `auto`  | `auto`/`browser`/`curl` — when to use the browser path |
+| `SHOPEE_HEADLESS`        | `0` (browser client) / `1` (refresh) | `1` hides the browser window; headed is more WAF-proof |
+| `SHOPEE_BROWSER_TIMEOUT` | `60`    | Seconds to wait for the SPA's API responses before giving up |
+| `SHOPEE_BROWSER_WALL_WAIT` | `90`  | Extra seconds to wait when the traffic-verification/captcha wall appears |
 | `SHOPEE_AUTO_REFRESH`    | `1`     | Auto-refresh cookies (via Playwright) on 90309999/429 blocks. Set `0` to disable |
-| `SHOPEE_HEADLESS`        | `1`     | Run the refresh browser headless. Set `0` to watch the challenge run |
 | `SHOPEE_COOKIE_TTL`      | `300`   | Cookie-cache lifetime in seconds. Refreshes at most once per TTL |
 | `SHOPEE_REFRESH_ATTEMPTS`| `3`     | Browser runs per refresh when the challenge tokens don't appear |
+| `SHOPEE_MONITOR_ENABLED` | `0`     | `1` turns on the flash-sale monitor (background thread) |
+| `SHOPEE_MONITOR_INTERVAL`| `15`    | Seconds between monitor polls of the flash sale |
+| `SHOPEE_MONITOR_MAX_PRICE` | `10000` | Rupiah threshold — items at or below this are flagged as "hot" |
+| `SHOPEE_AUTOCHECKOUT_ENABLED` | `0` | `1` auto-triggers checkout for hot items (stops before the final "Buat Pesanan" click — you finish in the browser) |
 
 ### API endpoints
 
 | Method | Path                  | Purpose                                             |
 |--------|-----------------------|-----------------------------------------------------|
-| GET    | `/api/health`         | Cookie status (`fresh`/`stale`/`missing`/`unknown`), Playwright availability, `auto_refresh_enabled`, `refresh_failures`, ISO `last_refresh_at`, `last_refresh_age_seconds`, SPC_CDS/SPC_EC presence, cookie count |
+| GET    | `/api/health`         | Cookie status (`fresh`/`stale`/`missing`/`unknown`), Playwright availability, `browser_available`/`browser_mode`, `auto_refresh_enabled`, `refresh_failures`, ISO `last_refresh_at`, `last_refresh_age_seconds`, SPC_CDS/SPC_EC presence, cookie count |
 | POST   | `/api/refresh-cookies`| Force a cookie refresh (`{"headless": false}` to watch). Blocks ~10-30s. 502 when playwright/chromium missing, 409 when a refresh is already running |
 | POST   | `/api/cookies`        | Store a manually captured session (`{"cookies": "..."}`) |
+| POST   | `/api/reset-profile`  | Close the browser and delete the profile (`backend/.browser-profile/`) so the next request starts fresh (re-seeds from `cookies.txt`) |
 | GET    | `/api/search?q=...`   | Search items (default sort: price ascending)        |
 | GET    | `/api/flash_sale`     | Flash-sale sessions + items                         |
+| GET    | `/api/monitor`        | Flash-sale monitor status (`enabled`/`interval`/`max_price`) + `hot_items` + `checkout` state (empty when disabled) |
+| POST   | `/api/checkout`       | Drive the browser to the checkout page for a hot item (`{"itemid": int, "shopid": int}`) — STOPS before the final "Buat Pesanan" click; the user clicks it in the browser window. 400 on missing ids, 200 with `ok:false` when busy/item unknown |
+| GET    | `/api/checkout/status`| Auto-checkout state (`idle`/`running`/`waiting_user`/`failed`) + item + message + `last_at` |
+
+### Auto-checkout (stops before the final click)
+
+`POST /api/checkout` (or the monitor with `SHOPEE_AUTOCHECKOUT_ENABLED=1`)
+drives the browser to the item's checkout page and **stops**: it navigates to
+the product page, clicks "Beli Sekarang", waits for the checkout URL, and
+returns with state `waiting_user` — the executor is freed and **you** click
+"Buat Pesanan" in the browser window to place the order. The final click is
+deliberately never automated.
+
+- The order uses the account's **default address and payment method** — make
+  sure ShopeePay balance (or COD) and the default address are set before
+  triggering.
+- Price safety: `trigger_checkout` refuses items above the monitor's
+  `SHOPEE_MONITOR_MAX_PRICE`; the price comes from the monitor's seconds-fresh
+  data, never parsed from the DOM.
+- The Flutter Monitor card shows the checkout state (green `waiting_user` /
+  red `failed`) and tapping a hot item triggers checkout.
+- **ToS / ban risk**: bot-assisted purchasing violates Shopee's ToS and can
+  get the account banned; checkout captcha/OTP may still require a human.
+  Use at your own risk, on an account you can afford to lose.
 
 ### How auto-refresh works
 
