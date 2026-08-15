@@ -60,6 +60,21 @@ browser; aggressive intervals can re-trigger the traffic-verification flag
 (seen as a 24h block). Keep `SHOPEE_MONITOR_INTERVAL` at 15s or higher and
 tune it up if the WAF starts flagging.
 
+**Session-boundary fast polling**: the monitor extracts the flash-sale session
+start times from the captured `get_all_sessions` body. When a session is about
+to start (within 30s) or has just started (within 60s), it polls at
+`SHOPEE_MONITOR_FAST_INTERVAL` (default 3s) instead of the normal interval —
+gimmick items (1-10 units) sell out in seconds right at session start, so the
+15s cadence is too slow there. Outside that window it falls back to the normal
+interval, keeping the WAF-friendly cadence.
+
+All monitor settings — on/off, poll interval, fast interval, max price, and
+auto-checkout — can be changed **live** from the Flutter Monitor card
+(toggles + max-price field) or via `POST /api/monitor/settings`; the
+`SHOPEE_MONITOR_*` and `SHOPEE_AUTOCHECKOUT_ENABLED` env vars are only the
+**initial defaults** at startup. Enabling the monitor at runtime starts its
+poll thread on demand; disabling stops it.
+
 ### Auto-checkout (optional — stops before the final click)
 
 With `SHOPEE_AUTOCHECKOUT_ENABLED=1`, the monitor auto-triggers checkout for
@@ -143,8 +158,9 @@ retries. Three consecutive refresh failures disable auto-refresh until restart
 | POST | `/api/cookies` | Store a manual session: `{"cookies": "a=1; b=2"}` |
 | POST | `/api/reset-profile` | Close the browser + delete the profile; next request starts fresh (re-seeds from `cookies.txt`) |
 | GET | `/api/search?q=...` | Search items |
-| GET | `/api/flash_sale` | Flash-sale sessions + items |
-| GET | `/api/monitor` | Monitor status (`enabled`/`interval`/`max_price`) + `hot_items` + `checkout` state (empty when disabled) |
+| GET | `/api/flash_sale` | Flash-sale sessions + items + `cheapest` (top 20 items by price ascending) |
+| GET | `/api/monitor` | Monitor status (`enabled`/`interval`/`fast_interval`/`max_price`) + `hot_items` + `auto_checkout` + `checkout` state (empty when disabled) |
+| POST | `/api/monitor/settings` | Change monitor/auto-checkout settings at runtime — partial body `{"enabled": bool?, "interval": number?, "fast_interval": number?, "max_price": number?, "auto_checkout": bool?}`. 400 with an Indonesian message on invalid values; 200 with the applied `settings` + `auto_checkout` |
 | POST | `/api/checkout` | Drive the browser to checkout for a hot item: `{"itemid": 1, "shopid": 2}`. Stops before "Buat Pesanan" — you click it in the window. 400 on missing ids; 200 with `ok:false` when busy or item unknown |
 | GET | `/api/checkout/status` | Auto-checkout state (`idle`/`running`/`waiting_user`/`failed`) + item + message + `last_at` |
 
@@ -160,7 +176,8 @@ retries. Three consecutive refresh failures disable auto-refresh until restart
 | `SHOPEE_COOKIE_TTL` | `300` | Cache lifetime in seconds |
 | `SHOPEE_REFRESH_ATTEMPTS` | `3` | Browser runs per refresh until tokens appear |
 | `SHOPEE_MONITOR_ENABLED` | `0` | `1` turns on the flash-sale monitor (background thread) |
-| `SHOPEE_MONITOR_INTERVAL` | `15` | Seconds between monitor polls — keep ≥15 to avoid re-triggering the WAF |
+| `SHOPEE_MONITOR_INTERVAL` | `15` | Seconds between monitor polls — the normal cadence; keep ≥15 to avoid re-triggering the WAF |
+| `SHOPEE_MONITOR_FAST_INTERVAL` | `3` | Seconds between monitor polls around session start times (within 30s before / 60s after a session start); validated 2-30 |
 | `SHOPEE_MONITOR_MAX_PRICE` | `10000` | Rupiah threshold; items at or below this are flagged as "hot" |
 | `SHOPEE_AUTOCHECKOUT_ENABLED` | `0` | `1` auto-triggers checkout for hot items (stops before the final "Buat Pesanan" click — you finish in the browser) |
 

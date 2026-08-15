@@ -95,9 +95,15 @@ request to /api/search or /api/flash_sale
 | `SHOPEE_COOKIE_TTL`      | `300`   | Cookie-cache lifetime in seconds. Refreshes at most once per TTL |
 | `SHOPEE_REFRESH_ATTEMPTS`| `3`     | Browser runs per refresh when the challenge tokens don't appear |
 | `SHOPEE_MONITOR_ENABLED` | `0`     | `1` turns on the flash-sale monitor (background thread) |
-| `SHOPEE_MONITOR_INTERVAL`| `15`    | Seconds between monitor polls of the flash sale |
+| `SHOPEE_MONITOR_INTERVAL`| `15`    | Seconds between monitor polls of the flash sale (the "normal" cadence) |
+| `SHOPEE_MONITOR_FAST_INTERVAL` | `3` | Seconds between monitor polls **around session start times** (within 30s before / 60s after a session start) — gimmick items sell out in seconds, so the monitor speeds up there and falls back to the normal interval otherwise |
 | `SHOPEE_MONITOR_MAX_PRICE` | `10000` | Rupiah threshold — items at or below this are flagged as "hot" |
 | `SHOPEE_AUTOCHECKOUT_ENABLED` | `0` | `1` auto-triggers checkout for hot items (stops before the final "Buat Pesanan" click — you finish in the browser) |
+
+The monitor extracts the flash-sale session start times from the captured
+`get_all_sessions` body and polls at `SHOPEE_MONITOR_FAST_INTERVAL` (default
+3s) whenever a session is about to start (within 30s) or has just started
+(within 60s); otherwise it polls at `SHOPEE_MONITOR_INTERVAL` (default 15s).
 
 ### API endpoints
 
@@ -108,8 +114,9 @@ request to /api/search or /api/flash_sale
 | POST   | `/api/cookies`        | Store a manually captured session (`{"cookies": "..."}`) |
 | POST   | `/api/reset-profile`  | Close the browser and delete the profile (`backend/.browser-profile/`) so the next request starts fresh (re-seeds from `cookies.txt`) |
 | GET    | `/api/search?q=...`   | Search items (default sort: price ascending)        |
-| GET    | `/api/flash_sale`     | Flash-sale sessions + items                         |
-| GET    | `/api/monitor`        | Flash-sale monitor status (`enabled`/`interval`/`max_price`) + `hot_items` + `checkout` state (empty when disabled) |
+| GET    | `/api/flash_sale`     | Flash-sale sessions + items + `cheapest` (top 20 items by price ascending) |
+| GET    | `/api/monitor`        | Flash-sale monitor status (`enabled`/`interval`/`fast_interval`/`max_price`) + `hot_items` + `auto_checkout` + `checkout` state (empty when disabled) |
+| POST   | `/api/monitor/settings`| Change monitor/auto-checkout settings at runtime — partial body `{"enabled": bool?, "interval": number?, "fast_interval": number?, "max_price": number?, "auto_checkout": bool?}`. 400 with an Indonesian message on invalid values (interval 5-3600s, fast_interval 2-30s, max_price >0 and ≤100.000.000); 200 with the applied `settings` + `auto_checkout` |
 | POST   | `/api/checkout`       | Drive the browser to the checkout page for a hot item (`{"itemid": int, "shopid": int}`) — STOPS before the final "Buat Pesanan" click; the user clicks it in the browser window. 400 on missing ids, 200 with `ok:false` when busy/item unknown |
 | GET    | `/api/checkout/status`| Auto-checkout state (`idle`/`running`/`waiting_user`/`failed`) + item + message + `last_at` |
 
