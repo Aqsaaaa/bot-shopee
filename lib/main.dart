@@ -121,6 +121,8 @@ class _HomePageState extends State<HomePage> {
   String? _productResult;
   String? _buyInfo;
   bool _loggingIn = false;
+  bool _resettingProfile = false;
+  String? _resetInfo;
   bool _checkingProduct = false;
   bool _buying = false;
   bool _headful = false;
@@ -135,12 +137,26 @@ class _HomePageState extends State<HomePage> {
   String? _flashSessionInfo;
   List<_FlashItem> _flashItems = const [];
 
+  List<Map<String, dynamic>> _hotItems = [];
+  bool _monitorLoading = false;
+  String? _monitorInfo;
+  Timer? _monitorTimer;
+  Map<String, dynamic> _checkoutStatus = const {};
+
   String _cookies = '';
 
   final List<String> _logs = [];
 
   @override
+  void initState() {
+    super.initState();
+    _monitorTimer =
+        Timer.periodic(const Duration(seconds: 5), (_) => _loadMonitor());
+  }
+
+  @override
   void dispose() {
+    _monitorTimer?.cancel();
     _cookieController.dispose();
     _urlController.dispose();
     _selVarianController.dispose();
@@ -315,6 +331,32 @@ class _HomePageState extends State<HomePage> {
     return '$n';
   }
 
+  Color _checkoutColor() {
+    switch (_checkoutStatus['state']) {
+      case 'waiting_user':
+        return Colors.green;
+      case 'failed':
+        return Colors.red;
+      case 'running':
+        return Colors.orange;
+      default:
+        return Colors.grey;
+    }
+  }
+
+  String _checkoutStateLabel() {
+    switch (_checkoutStatus['state']) {
+      case 'waiting_user':
+        return 'menunggu Anda — klik "Buat Pesanan" di jendela browser';
+      case 'running':
+        return 'berjalan...';
+      case 'failed':
+        return 'gagal';
+      default:
+        return 'idle';
+    }
+  }
+
   Future<void> _sendCookiesToBackend(String cookie) async {
     try {
       final res = await http
@@ -327,6 +369,47 @@ class _HomePageState extends State<HomePage> {
       _term('Backend cookies -> HTTP ${res.statusCode}');
     } catch (e) {
       _term('Backend tidak terhubung ($e) — jalankan: python backend/app.py');
+    }
+  }
+
+  Future<void> _resetProfile() async {
+    setState(() {
+      _resettingProfile = true;
+      _resetInfo = null;
+    });
+    _term('Reset profil browser...');
+    try {
+      final res = await http
+          .post(Uri.parse('$_kBackendBase/api/reset-profile'))
+          .timeout(const Duration(seconds: 10));
+      _term('Backend reset-profile -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['error'] != null) {
+        final msg = body['message'] is String ? body['message'] as String : 'Gagal';
+        setState(() => _resetInfo = msg);
+        _term('Reset profile error: $msg');
+        return;
+      }
+      if (body is Map && body['ok'] == true) {
+        final msg = body['message'] is String
+            ? body['message'] as String
+            : 'Profil browser di-reset. Sesi berikutnya memulai profil baru.';
+        _showSnack(msg);
+        _term('Reset profile berhasil: $msg');
+      } else {
+        final msg = body is Map && body['message'] is String
+            ? body['message'] as String
+            : 'Gagal reset profil browser';
+        setState(() => _resetInfo = msg);
+        _term('Reset profile gagal: $msg');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _resetInfo = 'Backend tidak terhubung: $e');
+        _term('Gagal reset profil: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _resettingProfile = false);
     }
   }
 
@@ -472,6 +555,90 @@ class _HomePageState extends State<HomePage> {
       }
     } finally {
       if (mounted) setState(() => _flashLoading = false);
+    }
+  }
+
+  Future<void> _loadMonitor() async {
+    if (_monitorLoading) return; // poll in flight — skip this tick
+    setState(() {
+      _monitorLoading = true;
+      _monitorInfo = null;
+    });
+    _term('Muat monitor flash sale...');
+    try {
+      final res = await http
+          .get(Uri.parse('$_kBackendBase/api/monitor'))
+          .timeout(const Duration(seconds: 10));
+      _term('GET monitor -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['error'] != null) {
+        final msg = body['message'] is String ? body['message'] as String : 'Gagal';
+        setState(() => _monitorInfo = msg);
+        _term('Monitor error: $msg');
+        return;
+      }
+      final items = body is Map ? body['hot_items'] as List? : null;
+      final hotItems = <Map<String, dynamic>>[];
+      if (items != null) {
+        for (final it in items) {
+          if (it is! Map) continue;
+          hotItems.add(Map<String, dynamic>.from(it));
+        }
+      }
+      final checkout = body is Map ? body['checkout'] : null;
+      setState(() {
+        _hotItems = hotItems;
+        _checkoutStatus = checkout is Map
+            ? Map<String, dynamic>.from(checkout)
+            : const {};
+      });
+      _term('Monitor: ${hotItems.length} item murah');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _monitorInfo = 'Backend tidak terhubung: $e');
+        _term('Gagal muat monitor: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _monitorLoading = false);
+    }
+  }
+
+  Future<void> _triggerCheckout(Map<String, dynamic> item) async {
+    final itemid = item['itemid'];
+    final shopid = item['shopid'];
+    if (itemid is! int || shopid is! int) {
+      _showSnack('Item tidak punya itemid/shopid — tidak bisa checkout');
+      return;
+    }
+    _term('Checkout item $itemid (shop $shopid)...');
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$_kBackendBase/api/checkout'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'itemid': itemid, 'shopid': shopid}),
+          )
+          .timeout(const Duration(seconds: 10));
+      _term('Backend checkout -> HTTP ${res.statusCode}');
+      final body = jsonDecode(res.body);
+      if (body is Map && body['ok'] == true) {
+        final msg = body['message'] is String
+            ? body['message'] as String
+            : 'Checkout dimulai';
+        _showSnack(msg);
+        _term('Checkout berhasil: $msg');
+      } else {
+        final msg = body is Map && body['message'] is String
+            ? body['message'] as String
+            : 'Checkout gagal';
+        _showSnack(msg);
+        _term('Checkout gagal: $msg');
+      }
+    } catch (e) {
+      if (mounted) {
+        _showSnack('Backend tidak terhubung: $e');
+        _term('Gagal checkout: $e');
+      }
     }
   }
 
@@ -669,6 +836,18 @@ class _HomePageState extends State<HomePage> {
                       : const Icon(Icons.login),
                   label: Text(loggedIn ? 'Cek ulang' : 'Masuk'),
                 ),
+                const SizedBox(width: 8),
+                FilledButton.tonalIcon(
+                  onPressed: _resettingProfile ? null : _resetProfile,
+                  icon: _resettingProfile
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh),
+                  label: const Text('Reset profil browser'),
+                ),
               ],
             ),
             if (loggedIn) ...[
@@ -689,6 +868,11 @@ class _HomePageState extends State<HomePage> {
             if (_loginInfo != null) ...[
               const SizedBox(height: 8),
               Text(_loginInfo!,
+                  style: const TextStyle(fontSize: 12, color: Colors.red)),
+            ],
+            if (_resetInfo != null) ...[
+              const SizedBox(height: 8),
+              Text(_resetInfo!,
                   style: const TextStyle(fontSize: 12, color: Colors.red)),
             ],
           ],
@@ -1170,6 +1354,156 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _buildMonitorCard() {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.local_fire_department, color: Colors.orange),
+                const SizedBox(width: 6),
+                const Text('Monitor Flash Sale',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                const Spacer(),
+                if (_monitorLoading)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Item flash sale murah (≤ ambang harga) yang baru muncul — '
+              'di-poll otomatis dari backend tiap beberapa detik. '
+              'Ketuk item untuk checkout (berhenti sebelum klik "Buat Pesanan").',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            if (_checkoutStatus.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: _checkoutColor().withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.shopping_cart_checkout,
+                        size: 16, color: _checkoutColor()),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Checkout: ${_checkoutStateLabel()}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: _checkoutColor(),
+                            ),
+                          ),
+                          if ((_checkoutStatus['message'] is String) &&
+                              (_checkoutStatus['message'] as String)
+                                  .isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(_checkoutStatus['message'] as String,
+                                style: const TextStyle(
+                                    fontSize: 11, color: Colors.grey)),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (_monitorInfo != null) ...[
+              const SizedBox(height: 8),
+              Text(_monitorInfo!,
+                  style: const TextStyle(fontSize: 12, color: Colors.red)),
+            ],
+            if (_monitorInfo == null && _hotItems.isEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('Belum ada item murah terdeteksi',
+                  style: TextStyle(fontSize: 12, color: Colors.grey)),
+            ],
+            if (_hotItems.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Container(
+                height: 300,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ListView.separated(
+                  itemCount: _hotItems.length,
+                  separatorBuilder: (_, _) =>
+                      Divider(height: 1, color: Colors.grey.shade200),
+                  itemBuilder: (context, i) {
+                    final item = _hotItems[i];
+                    final name = item['name'] is String ? item['name'] as String : '';
+                    final price =
+                        item['price'] is num ? (item['price'] as num).toDouble() : 0.0;
+                    final url = item['url'] is String ? item['url'] as String : '';
+                    return InkWell(
+                      onTap: () => _triggerCheckout(item),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    name.isEmpty ? '(tanpa nama)' : name,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _formatRupiah(price),
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.orange.shade800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    url,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 11, color: Colors.grey),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildTerminalCard() {
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
@@ -1238,6 +1572,7 @@ class _HomePageState extends State<HomePage> {
               _buildLoginCard(),
               _buildSearchCard(),
               _buildFlashSaleCard(),
+              _buildMonitorCard(),
               _buildProductCard(),
               _buildTerminalCard(),
             ],
