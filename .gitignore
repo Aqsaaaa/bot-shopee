@@ -43,3 +43,12 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Backend (Python)
+backend/.venv/
+backend/__pycache__/
+backend/cookies.txt
+# Challenge-token cache — contains the live session credentials, never commit
+backend/cookies_cache.json
+# Persistent browser session (logged-in profile) — contains live credentials
+backend/.browser-profile/

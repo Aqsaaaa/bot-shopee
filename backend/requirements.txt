@@ -1,0 +1,6 @@
+flask>=3.0
+flask-cors>=4.0
+curl_cffi>=0.16
+requests>=2.31
+playwright>=1.40.0
+pytest>=8.0
